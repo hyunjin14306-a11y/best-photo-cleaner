@@ -131,4 +131,73 @@ object PhotoScoring {
 
     fun reasonLine(f: PhotoFeatures, mode: ShootMode, bestSharp: Float): String =
         "추천 이유 · " + badges(f, mode, bestSharp).joinToString(" · ")
+
+    // ── v1.2.0: '귀엽고 추억이 될 만한 컷' 추억 추천 점수와 감성 배지 ─────────────
+
+    /**
+     * 귀엽고 추억이 될 만한 컷 점수 (0..100).
+     * 인물이 있는 사진: 얼굴 크기(면적 비율) · 환한 미소 · 또렷한 눈 · 정면 응시 · 선명도 · 노출 · 따뜻한 색감.
+     * 인물이 없는 사진(풍경·사물): 선명도 · 노출 · 따뜻한 색감·색감 · 삼분할 구도.
+     * 각 분기의 가중치 합은 정확히 1.0이다.
+     */
+    fun memorableScore(f: PhotoFeatures): Float {
+        val total = if (f.hasFace) {
+            val size = clamp01(f.faceAreaRatio / 0.16f)
+            val smile = clamp01(f.smileAvg ?: 0.35f)
+            val eyes = clamp01(f.eyeOpenAvg ?: 0.70f)
+            val facing = clamp01(f.faceFacingFront)
+            val sharp = clamp01(0.6f * f.sharpPerson + 0.4f * f.faceSharpNorm)
+            val warm = warmScore(f)
+            0.24f * size + 0.20f * smile + 0.14f * eyes + 0.12f * facing +
+                0.12f * sharp + 0.06f * clamp01(f.expo) + 0.12f * warm
+        } else {
+            val sharp = clamp01(f.sharpTravel)
+            val warm = warmScore(f)
+            0.34f * sharp + 0.20f * clamp01(f.expo) + 0.26f * warm + 0.20f * clamp01(f.thirds)
+        }
+        return 100f * clamp01(total)
+    }
+
+    /** 따뜻한 색감 + 색감 종합 (0..1) */
+    fun warmScore(f: PhotoFeatures): Float = clamp01(0.55f * clamp01(f.warmth) + 0.45f * clamp01(f.colorfulness))
+
+    /**
+     * 직관적인 추억 배지 (숫자 점수 대신 이모지 + 짧은 말).
+     * @param sharpest 이 그룹에서 선명도가 가장 높은 컷인지
+     * @param isTop 이 그룹의 '💛 추억 추천 컷'인지
+     */
+    fun memoryBadges(f: PhotoFeatures, sharpest: Boolean, isTop: Boolean): List<String> {
+        val out = ArrayList<String>(5)
+        if (isTop) out.add("💛 추억 추천")
+        val smile = f.smileAvg
+        val eye = f.eyeOpenAvg
+        if (f.hasFace) {
+            if (smile != null) {
+                if (smile >= 0.60f) out.add("😊 환한 미소")
+                else if (smile >= 0.35f) out.add("🙂 부드러운 미소")
+            }
+            if (eye != null) {
+                when {
+                    eye < 0.40f -> out.add("😴 눈 감음")
+                    eye >= 0.65f && f.faceFacingFront >= 0.55f -> out.add("👀 또렷한 눈 맞춤")
+                    eye >= 0.65f -> out.add("👀 또렷한 눈")
+                }
+            }
+        }
+        if (sharpest) out.add("✨ 가장 또렷해요")
+        else if (sharp(f, ShootMode.PERSON) >= 0.5f) out.add("🔍 또렷한 디테일")
+        if (warmScore(f) >= 0.60f) out.add("🌈 화사한 색감")
+        if (f.hasFace) {
+            if (f.faceAreaRatio >= 0.10f) out.add("🍼 큼직한 얼굴")
+            else if (f.faceCount >= 2) out.add("👨‍👩‍👧 함께한 얼굴 ${f.faceCount}명")
+        }
+        if (f.expo >= 0.70f) out.add("☀️ 밝고 고른 빛")
+        if (!f.hasFace && f.thirds >= 0.5f) out.add("📐 안정된 구도")
+        if (out.isEmpty()) out.add("🙂 무난한 컷")
+        if (!isTop && out.size > 4) return out.take(4)
+        return out.take(5)
+    }
+
+    fun memoryReasonLine(f: PhotoFeatures, sharpest: Boolean, isTop: Boolean): String =
+        memoryBadges(f, sharpest, isTop).joinToString(" · ")
 }

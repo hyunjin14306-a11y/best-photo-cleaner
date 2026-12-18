@@ -108,3 +108,24 @@ data class AlbumSummary(
     val name: String,
     val count: Int
 )
+
+/** 추억 추천(비슷한 사진 묶음)을 보여 주는 기준: 날짜별 / 폴더(앨범)별 */
+enum class GroupBasis(val key: String, val label: String, val icon: String) {
+    DATE("date", "날짜별 묶음", "📅"),
+    FOLDER("folder", "폴더(앨범)별 묶음", "📁");
+
+    companion object {
+        fun fromKey(key: String?): GroupBasis = entries.firstOrNull { it.key == key } ?: DATE
+    }
+}
+
+/** 사진 보기 크기: 1열 큰 피드 / 2열 큰 카드 / 3열 모아보기 */
+enum class ViewSize(val key: String, val label: String, val shortLabel: String, val columns: Int) {
+    FEED("feed", "1열 피드", "🖼 1열", 1),
+    TWO("two", "2열 큰 카드", "▣ 2열", 2),
+    THREE("three", "3열 모아보기", "⊞ 3열", 3);
+
+    companion object {
+        fun fromKey(key: String?): ViewSize = entries.firstOrNull { it.key == key } ?: TWO
+    }
+}

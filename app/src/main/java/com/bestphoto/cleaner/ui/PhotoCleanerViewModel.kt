@@ -11,6 +11,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.bestphoto.cleaner.analysis.ClusteredPhoto
+import com.bestphoto.cleaner.analysis.MemoryRecommendation
 import com.bestphoto.cleaner.analysis.PhotoAnalyzer
 import com.bestphoto.cleaner.analysis.PhotoFeatures
 import com.bestphoto.cleaner.analysis.PhotoGrouping
@@ -20,10 +21,13 @@ import com.bestphoto.cleaner.data.CachedFeature
 import com.bestphoto.cleaner.data.FeatureCacheStore
 import com.bestphoto.cleaner.data.GalleryPhoto
 import com.bestphoto.cleaner.data.GalleryRepository
+import com.bestphoto.cleaner.data.GroupBasis
 import com.bestphoto.cleaner.data.PersistedSession
 import com.bestphoto.cleaner.data.Sensitivity
 import com.bestphoto.cleaner.data.SessionStore
 import com.bestphoto.cleaner.data.ShootMode
+import com.bestphoto.cleaner.data.ViewSize
+import com.bestphoto.cleaner.data.YearAlbumExporter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,24 +55,38 @@ data class ScoredPhoto(
     val photo: GalleryPhoto,
     val features: PhotoFeatures,
     val score: Float,
+    /** 귀엽고 추억이 될 만한 컷 점수 (0..100) — 그룹의 '💛 추억 추천 컷' 1순위 선정에 사용 */
+    val memorable: Float,
     val mode: ShootMode
 )
 
-/** 유사 사진 그룹 (사진은 점수 내림차순) */
+/** 유사 사진 그룹 (사진은 추억 추천 순 → 점수 순으로 정렬, 첫 번째가 '💛 추억 추천 컷') */
 data class PhotoGroupUi(
     val photos: List<ScoredPhoto>,
     val bestSharp: Float
 ) {
     val isMulti: Boolean get() = photos.size > 1
+    /** 그룹에서 가장 추천하는 '💛 추억 추천 컷' */
+    val recommended: ScoredPhoto get() = photos.first()
     val bestSharpPhoto: ScoredPhoto get() = photos.first()
+    val photoIds: Set<Long> get() = photos.mapTo(HashSet()) { it.photo.id }
 }
 
 enum class Phase { NEEDS_SCAN, ANALYZING, RESULT }
 
-/** 메인 화면 상단 2개 탭 */
+/** 메인 화면 상단 3개 탭 */
 enum class HomeTab(val label: String) {
-    BEST("✨ 베스트 컷 정리"),
-    TIMELINE("📅 날짜별 타임라인")
+    MEMORY("✨ 추억 추천"),
+    TIMELINE("📅 타임라인"),
+    FAVORITES("⭐ 즐겨찾기");
+
+    companion object {
+        /** v1.1.0 의 "BEST" 탭은 "MEMORY" 로 이어받는다 */
+        fun fromKey(key: String?): HomeTab = when (key) {
+            "BEST" -> MEMORY
+            else -> entries.firstOrNull { it.name == key } ?: MEMORY
+        }
+    }
 }
 
 /** 시스템 삭제 확인창·레거시 권한 요청을 UI가 실행하도록 전달하는 계획 */
@@ -82,6 +100,20 @@ sealed interface DeletePlan {
     data object None : DeletePlan
 }
 
+/** 📚 1년 베스트 앨범 폴더 내보내기 진행/결과 상태 */
+data class ExportState(
+    val year: Int,
+    val total: Int = 0,
+    val done: Int = 0,
+    val copied: Int = 0,
+    val skipped: Int = 0,
+    val failed: Int = 0,
+    val running: Boolean = true,
+    val finished: Boolean = false,
+    val folderLabel: String = "",
+    val error: String? = null
+)
+
 data class UiState(
     val hasPermission: Boolean = false,
     val loadingGallery: Boolean = false,
@@ -91,13 +123,23 @@ data class UiState(
     val sensitivity: Sensitivity = Sensitivity.NORMAL,
     val albumId: String? = null,
     val periodDays: Int = 0,
-    val tab: HomeTab = HomeTab.BEST,
+    /** 연도 필터 (null = 전체, 예: 2026) */
+    val yearFilter: Int? = null,
+    val tab: HomeTab = HomeTab.MEMORY,
     val phase: Phase = Phase.NEEDS_SCAN,
     val progressDone: Int = 0,
     val progressTotal: Int = 0,
     val groups: List<PhotoGroupUi> = emptyList(),
     val analyzedCount: Int = 0,
     val keptIds: Set<Long> = emptySet(),
+    /** ⭐ 즐겨찾기한 사진 id — 삭제 대상에서 자동 보호 */
+    val favoriteIds: Set<Long> = emptySet(),
+    /** 🔓 '비슷한 사진 아님(그룹 풀기)'으로 낱장 처리한 사진 id */
+    val ungroupedIds: Set<Long> = emptySet(),
+    /** 추억 추천 묶음 기준 (날짜별 / 폴더별) */
+    val groupBasis: GroupBasis = GroupBasis.DATE,
+    /** 사진 보기 크기 (1열 피드 / 2열 큰 카드 / 3열 모아보기) */
+    val viewSize: ViewSize = ViewSize.TWO,
     /** 지금 필터된 사진 중 기기 내부 캐시(feature cache)에 특징이 있는 장수 */
     val cachedCount: Int = 0,
     /** 이번 분석에서 캐시로 즉시 복원한 장수 (AnalyzingCard·ScanCard 안내용) */
@@ -106,6 +148,8 @@ data class UiState(
     val timelineSelectedIds: Set<Long> = emptySet(),
     val pendingPlan: DeletePlan? = null,
     val message: String? = null,
+    /** 📚 연도 베스트 앨범 폴더 내보내기 상태 (다이얼로그 표시용) */
+    val export: ExportState? = null,
     val showSelfCheck: Boolean = false,
     val selfCheck: List<SelfCheck.Result> = emptyList()
 )
@@ -141,9 +185,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     private val saveExecutor = Executors.newSingleThreadExecutor()
 
     private enum class DeleteChannel { NONE, SYSTEM, LEGACY }
-    private enum class DeleteOrigin { BEST, TIMELINE }
+    private enum class DeleteOrigin { MEMORY, TIMELINE }
     private var deleteChannel = DeleteChannel.NONE
-    private var deleteOrigin = DeleteOrigin.BEST
+    private var deleteOrigin = DeleteOrigin.MEMORY
     private var pendingSystemIds: List<Long> = emptyList()
     private val legacyQueue = ArrayDeque<Long>()
     private val legacyDeleted = ArrayList<Long>()
@@ -155,13 +199,19 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             pendingRestoreKept = if (saved.keptCustomized) saved.keptIds.toSet() else null
             analysisInProgress = saved.analysisInProgress
             analysisDone = saved.analysisDone
+            val favorites = saved.favoriteIds.toSet()
             _state.value = UiState(
                 mode = ShootMode.fromKey(saved.mode),
                 sensitivity = Sensitivity.fromKey(saved.sensitivity),
                 albumId = saved.albumId,
                 periodDays = saved.periodDays,
-                tab = runCatching { HomeTab.valueOf(saved.tab) }.getOrDefault(HomeTab.BEST),
-                timelineSelectedIds = saved.timelineSelectedIds.toSet()
+                yearFilter = saved.yearFilter.takeIf { it > 0 },
+                tab = HomeTab.fromKey(saved.tab),
+                timelineSelectedIds = saved.timelineSelectedIds.filterTo(HashSet()) { it !in favorites },
+                favoriteIds = favorites,
+                ungroupedIds = saved.ungroupedIds.toSet(),
+                groupBasis = GroupBasis.fromKey(saved.groupBasis),
+                viewSize = ViewSize.fromKey(saved.viewSize)
             )
         }
         sessionReady = true
@@ -248,11 +298,16 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             keptCustomized = keptCustomized,
             timelineSelectedIds = st.timelineSelectedIds.toList(),
             analysisInProgress = analysisInProgress,
-            analysisDone = analysisDone
+            analysisDone = analysisDone,
+            favoriteIds = st.favoriteIds.toList(),
+            ungroupedIds = st.ungroupedIds.toList(),
+            groupBasis = st.groupBasis.key,
+            viewSize = st.viewSize.key,
+            yearFilter = st.yearFilter ?: 0
         )
     }
 
-    /** 마지막 화면 상태(탭·모드·민감도·수동 선택·분석 진행 여부)를 내부 저장소에 남긴다 */
+    /** 마지막 화면 상태(탭·모드·민감도·수동 선택·즐겨찾기·분석 진행 여부)를 내부 저장소에 남긴다 */
     fun persistSession() {
         if (!sessionReady) return
         val snap = snapshotSession()
@@ -303,15 +358,18 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             var cachedNow = 0
             _state.update { st ->
                 val album = st.albumId?.takeIf { id -> photos.any { it.bucketId == id } }
-                val filtered = applyFilter(photos, album, st.periodDays)
+                val year = st.yearFilter?.takeIf { y -> photos.any { YearAlbumExporter.yearOf(it.dateTakenMs) == y } }
+                val filtered = applyFilter(photos, album, st.periodDays, year)
                 val cached = countCached(filtered)
                 filteredNow = filtered
                 cachedNow = cached
+                val favorites = st.favoriteIds.filterTo(HashSet()) { it in validIds }
                 st.copy(
                     loadingGallery = false,
                     allPhotos = photos,
                     filteredPhotos = filtered,
                     albumId = album,
+                    yearFilter = year,
                     phase = Phase.NEEDS_SCAN,
                     groups = emptyList(),
                     keptIds = emptySet(),
@@ -320,7 +378,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     progressTotal = 0,
                     restoredCount = 0,
                     cachedCount = cached,
-                    timelineSelectedIds = st.timelineSelectedIds.filterTo(HashSet()) { it in validIds }
+                    favoriteIds = favorites,
+                    ungroupedIds = st.ungroupedIds.filterTo(HashSet()) { it in validIds },
+                    timelineSelectedIds = st.timelineSelectedIds.filterTo(HashSet()) { it in validIds && it !in favorites }
                 )
             }
             onGalleryLoaded(filteredNow, cachedNow)
@@ -359,11 +419,17 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    // ── 필터 · 모드 · 탭 ───────────────────────────────────────────────
+    // ── 필터 · 모드 · 탭 · 보기 방식 ──────────────────────────────────────
 
-    private fun applyFilter(photos: List<GalleryPhoto>, albumId: String?, periodDays: Int): List<GalleryPhoto> {
+    private fun applyFilter(
+        photos: List<GalleryPhoto>,
+        albumId: String?,
+        periodDays: Int,
+        yearFilter: Int? = null
+    ): List<GalleryPhoto> {
         val cutoff = if (periodDays > 0) System.currentTimeMillis() - periodDays * 86_400_000L else 0L
-        return photos.filter { p ->
+        val byYear = YearAlbumExporter.filterByYear(photos, yearFilter)
+        return byYear.filter { p ->
             (albumId == null || p.bucketId == albumId) && (cutoff == 0L || p.dateTakenMs >= cutoff)
         }
     }
@@ -371,6 +437,18 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     fun setTab(tab: HomeTab) {
         if (_state.value.tab == tab) return
         _state.update { it.copy(tab = tab) }
+        persistSession()
+    }
+
+    fun setGroupBasis(basis: GroupBasis) {
+        if (_state.value.groupBasis == basis) return
+        _state.update { it.copy(groupBasis = basis) }
+        persistSession()
+    }
+
+    fun setViewSize(size: ViewSize) {
+        if (_state.value.viewSize == size) return
+        _state.update { it.copy(viewSize = size) }
         persistSession()
     }
 
@@ -391,7 +469,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     fun setAlbum(albumId: String?) {
         if (_state.value.albumId == albumId) return
         resetForFilter { st ->
-            val filtered = applyFilter(st.allPhotos, albumId, st.periodDays)
+            val filtered = applyFilter(st.allPhotos, albumId, st.periodDays, st.yearFilter)
             st.copy(albumId = albumId, filteredPhotos = filtered)
         }
     }
@@ -399,8 +477,17 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     fun setPeriodDays(days: Int) {
         if (_state.value.periodDays == days) return
         resetForFilter { st ->
-            val filtered = applyFilter(st.allPhotos, st.albumId, days)
+            val filtered = applyFilter(st.allPhotos, st.albumId, days, st.yearFilter)
             st.copy(periodDays = days, filteredPhotos = filtered)
+        }
+    }
+
+    /** 연도(1년) 단위 필터 — null이면 전체 */
+    fun setYearFilter(year: Int?) {
+        if (_state.value.yearFilter == year) return
+        resetForFilter { st ->
+            val filtered = applyFilter(st.allPhotos, st.albumId, st.periodDays, year)
+            st.copy(yearFilter = year, filteredPhotos = filtered)
         }
     }
 
@@ -410,8 +497,13 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         analysisInProgress = false
         analysisDone = false
         pendingRestoreKept = null
+        var filteredAfter: List<GalleryPhoto> = emptyList()
+        var cachedAfter = 0
         _state.update { st ->
             val next = transform(st)
+            val cached = countCached(next.filteredPhotos)
+            filteredAfter = next.filteredPhotos
+            cachedAfter = cached
             next.copy(
                 phase = Phase.NEEDS_SCAN,
                 groups = emptyList(),
@@ -420,11 +512,13 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 progressDone = 0,
                 progressTotal = 0,
                 restoredCount = 0,
-                cachedCount = countCached(next.filteredPhotos),
+                cachedCount = cached,
                 timelineSelectedIds = emptySet()
             )
         }
         persistSession()
+        // 연도·앨범을 바꿨을 때 그 사진들이 전부 캐시에 있으면 버튼 없이 바로 결과를 복원한다
+        onGalleryLoaded(filteredAfter, cachedAfter)
     }
 
     // ── 분석 ──────────────────────────────────────────────────────────
@@ -534,18 +628,32 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         photos: List<GalleryPhoto>,
         mode: ShootMode,
         sens: Sensitivity,
-        features: Map<Long, PhotoFeatures>
+        features: Map<Long, PhotoFeatures>,
+        favorites: Set<Long>,
+        ungrouped: Set<Long>
     ): GroupComputation {
         val items = ArrayList<ClusteredPhoto<GalleryPhoto>>(photos.size)
         for (p in photos) {
             val f = features[p.id] ?: continue
             items.add(ClusteredPhoto(p, p.dateTakenMs, f))
         }
-        val clusters = PhotoGrouping.cluster(items, sens)
+        // '비슷한 사진 아님(그룹 풀기)'으로 표시된 사진은 클러스터링에서 빠져 각자 낱장 그룹이 된다
+        val clusters = PhotoGrouping.clusterWithUngrouped(items, sens) { it.id in ungrouped }
         val scoredGroups = clusters.map { cluster ->
             val scored = cluster.map { cp ->
-                ScoredPhoto(cp.item, cp.features, PhotoScoring.score(cp.features, mode), mode)
-            }.sortedWith(compareByDescending<ScoredPhoto> { it.score }.thenBy { it.photo.id })
+                ScoredPhoto(
+                    photo = cp.item,
+                    features = cp.features,
+                    score = PhotoScoring.score(cp.features, mode),
+                    memorable = PhotoScoring.memorableScore(cp.features),
+                    mode = mode
+                )
+            }.sortedWith(
+                // 1순위: 귀엽고 추억이 될 만한 컷 → 그다음 모드 점수 → id
+                compareByDescending<ScoredPhoto> { it.memorable }
+                    .thenByDescending { it.score }
+                    .thenBy { it.photo.id }
+            )
             val bestSharp = scored.maxOf { PhotoScoring.sharp(it.features, mode) }
             PhotoGroupUi(scored, bestSharp)
         }
@@ -553,17 +661,22 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             .sortedByDescending { g -> g.photos.maxOf { it.photo.dateTakenMs } }
         val singles = scoredGroups.filter { it.photos.size == 1 }
             .sortedByDescending { g -> g.photos[0].photo.dateTakenMs }
-        val kept = multi.map { it.photos.first().photo.id }.toSet()
+        // 기본 '남김' = 각 그룹의 추천 컷 + 즐겨찾기(절대 삭제되지 않게 보호)
+        val kept = HashSet<Long>()
+        multi.forEach { kept.add(it.recommended.photo.id) }
+        for (g in scoredGroups) for (sp in g.photos) if (sp.photo.id in favorites) kept.add(sp.photo.id)
         return GroupComputation(multi + singles, kept, items.size)
     }
 
-    /** 캐시된 특징으로 즉시 다시 채점·묶기 (모드/민감도 변경, 삭제 후, 캐시 복원) */
+    /** 캐시된 특징으로 즉시 다시 채점·묶기 (모드/민감도 변경, 삭제 후, 캐시 복원, 그룹 풀기) */
     private fun regroup() {
         regroupJob?.cancel()
         val snapshot = _state.value
         val mode = snapshot.mode
         val sens = snapshot.sensitivity
         val photos = snapshot.filteredPhotos
+        val favorites = snapshot.favoriteIds
+        val ungrouped = snapshot.ungroupedIds
         if (photos.isEmpty()) {
             _state.update {
                 it.copy(
@@ -579,7 +692,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
         regroupJob = viewModelScope.launch {
             val features = withContext(Dispatchers.Default) { collectFeatures(photos) }
-            val comp = withContext(Dispatchers.Default) { computeGroups(photos, mode, sens, features) }
+            val comp = withContext(Dispatchers.Default) {
+                computeGroups(photos, mode, sens, features, favorites, ungrouped)
+            }
             var appliedPending = false
             _state.update { cur ->
                 when {
@@ -595,7 +710,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                         val pending = pendingRestoreKept
                         val restored = pending?.filterTo(HashSet()) { it in groupIds }
                         appliedPending = restored != null
-                        val kept = if (!restored.isNullOrEmpty()) restored else comp.keptIds
+                        // 즐겨찾기는 어떤 경우에도 남길 사진 집합에 포함된다
+                        val favKept = cur.favoriteIds.filterTo(HashSet()) { it in groupIds }
+                        val kept = if (!restored.isNullOrEmpty()) restored + favKept else comp.keptIds + favKept
                         cur.copy(
                             phase = Phase.RESULT,
                             groups = comp.groups,
@@ -622,31 +739,78 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    // ── 남길 사진 선택 ──────────────────────────────────────────────────
+    // ── 남길 사진 선택 · 즐겨찾기 · 그룹 풀기 ─────────────────────────────
 
     fun toggleKeep(photoId: Long) {
-        _state.update { st ->
-            val kept = if (photoId in st.keptIds) st.keptIds - photoId else st.keptIds + photoId
-            st.copy(keptIds = kept)
+        val st = _state.value
+        if (photoId in st.favoriteIds && photoId in st.keptIds) {
+            setMessage("⭐ 즐겨찾기 사진은 보호 중이에요. 별을 해제하면 정리 대상으로 바꿀 수 있어요.")
+            return
+        }
+        _state.update { cur ->
+            val kept = if (photoId in cur.keptIds) cur.keptIds - photoId else cur.keptIds + photoId
+            cur.copy(keptIds = kept)
         }
         keptCustomized = true
         persistSession()
     }
 
+    /** '이 사진만 남기기' / '💛 추천 컷만 남기기' — 그 그룹의 즐겨찾기는 함께 보호된다 */
     fun keepOnly(photoId: Long, groupPhotoIds: Set<Long>) {
         _state.update { st ->
-            st.copy(keptIds = (st.keptIds - groupPhotoIds) + photoId)
+            val next = MemoryRecommendation.keepOnly(groupPhotoIds, photoId, st.favoriteIds)
+            st.copy(keptIds = (st.keptIds - groupPhotoIds) + next)
         }
         keptCustomized = true
         persistSession()
+    }
+
+    /** '🙆 모두 남기기' — 그 그룹은 아무것도 정리하지 않는다 */
+    fun keepAllInGroup(groupPhotoIds: Set<Long>) {
+        if (groupPhotoIds.isEmpty()) return
+        _state.update { st -> st.copy(keptIds = st.keptIds + groupPhotoIds) }
+        keptCustomized = true
+        persistSession()
+    }
+
+    /** ⭐ 즐겨찾기 토글 — 추가하면 남김 + 타임라인 선택 해제(삭제 대상에서 자동 보호) */
+    fun toggleFavorite(photoId: Long) {
+        var added = false
+        _state.update { st ->
+            if (photoId in st.favoriteIds) {
+                st.copy(favoriteIds = st.favoriteIds - photoId)
+            } else {
+                added = true
+                st.copy(
+                    favoriteIds = st.favoriteIds + photoId,
+                    keptIds = st.keptIds + photoId,
+                    timelineSelectedIds = st.timelineSelectedIds - photoId
+                )
+            }
+        }
+        if (added) keptCustomized = true
+        persistSession()
+        setMessage(if (added) "⭐ 즐겨찾기에 추가했어요. 정리 대상에서 자동 보호돼요." else "즐겨찾기를 해제했어요.")
+    }
+
+    /** 🔓 '비슷한 사진 아님(그룹 풀기)' — 이 묶음은 다시 낱장 컷으로 따로 보여 준다 */
+    fun ungroupPhotos(groupPhotoIds: Set<Long>) {
+        if (groupPhotoIds.isEmpty()) return
+        _state.update { st -> st.copy(ungroupedIds = st.ungroupedIds + groupPhotoIds) }
+        persistSession()
+        setMessage("🔓 비슷한 사진 묶음을 풀었어요. 낱장 컷으로 따로 보여요.")
+        regroup()
     }
 
     private fun deleteTargets(st: UiState): List<GalleryPhoto> {
         val out = ArrayList<GalleryPhoto>()
         for (g in st.groups) {
             if (g.photos.size <= 1) continue
+            val ids = MemoryRecommendation.deleteCandidates(g.photoIds, st.keptIds, st.favoriteIds)
+            if (ids.isEmpty()) continue
+            val idSet = ids.toSet()
             for (p in g.photos) {
-                if (p.photo.id !in st.keptIds) out.add(p.photo)
+                if (p.photo.id in idSet) out.add(p.photo)
             }
         }
         return out
@@ -655,22 +819,33 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     // ── 날짜별 타임라인 선택 ────────────────────────────────────────────
 
     fun toggleTimelineSelection(photoId: Long) {
-        _state.update { st ->
-            val sel = if (photoId in st.timelineSelectedIds) st.timelineSelectedIds - photoId
-            else st.timelineSelectedIds + photoId
-            st.copy(timelineSelectedIds = sel)
+        val st = _state.value
+        if (photoId in st.favoriteIds && photoId !in st.timelineSelectedIds) {
+            setMessage("⭐ 즐겨찾기 사진은 보호 중이라 정리 대상에서 빠져요. 별을 해제하면 선택할 수 있어요.")
+            return
+        }
+        _state.update { cur ->
+            val sel = if (photoId in cur.timelineSelectedIds) cur.timelineSelectedIds - photoId
+            else cur.timelineSelectedIds + photoId
+            cur.copy(timelineSelectedIds = sel)
         }
         persistSession()
     }
 
-    /** 날짜 머리글의 "이날 전체" — 그날 사진이 모두 선택돼 있으면 해제, 아니면 전부 선택 */
+    /** 날짜 머리글의 "이날 전체" — 즐겨찾기는 빼고 선택/해제한다 */
     fun toggleDaySelection(photoIds: Collection<Long>) {
         if (photoIds.isEmpty()) return
-        _state.update { st ->
-            val ids = photoIds.toSet()
-            val allSelected = ids.all { it in st.timelineSelectedIds }
-            val sel = if (allSelected) st.timelineSelectedIds - ids else st.timelineSelectedIds + ids
-            st.copy(timelineSelectedIds = sel)
+        val st = _state.value
+        val candidates = MemoryRecommendation.selectableIds(photoIds, st.favoriteIds)
+        if (candidates.isEmpty()) {
+            setMessage("이 날 사진은 모두 ⭐ 즐겨찾기라 정리 대상에서 보호돼요.")
+            return
+        }
+        _state.update { cur ->
+            val ids = candidates.toSet()
+            val allSelected = ids.all { it in cur.timelineSelectedIds }
+            val sel = if (allSelected) cur.timelineSelectedIds - ids else cur.timelineSelectedIds + ids
+            cur.copy(timelineSelectedIds = sel)
         }
         persistSession()
     }
@@ -681,22 +856,60 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         persistSession()
     }
 
+    // ── 🃏 스와이프 정리 모드용: 한 장 단위 남김/정리/즐겨찾기 ──────────────
+
+    /** 스와이프 '남김' (추억 추천 묶음) */
+    fun markKeep(photoId: Long) {
+        _state.update { st -> st.copy(keptIds = st.keptIds + photoId) }
+        keptCustomized = true
+        persistSession()
+    }
+
+    /** 스와이프 '정리' (추억 추천 묶음) — 즐겨찾기는 보호 */
+    fun markDelete(photoId: Long) {
+        val st = _state.value
+        if (photoId in st.favoriteIds) {
+            setMessage("⭐ 즐겨찾기 사진은 보호 중이라 정리 대상으로 바꿀 수 없어요.")
+            return
+        }
+        _state.update { cur -> cur.copy(keptIds = cur.keptIds - photoId) }
+        keptCustomized = true
+        persistSession()
+    }
+
+    /** 스와이프 '정리 대상' (타임라인) — 즐겨찾기는 보호 */
+    fun markTimelineSelected(photoId: Long) {
+        val st = _state.value
+        if (photoId in st.favoriteIds) {
+            setMessage("⭐ 즐겨찾기 사진은 보호 중이라 정리 대상에서 빠져요.")
+            return
+        }
+        _state.update { cur -> cur.copy(timelineSelectedIds = cur.timelineSelectedIds + photoId) }
+        persistSession()
+    }
+
+    /** 스와이프 '남김' (타임라인) */
+    fun markTimelineUnselected(photoId: Long) {
+        _state.update { cur -> cur.copy(timelineSelectedIds = cur.timelineSelectedIds - photoId) }
+        persistSession()
+    }
+
     // ── 실제 삭제 (Android 11+ 공식 MediaStore 삭제 API + 이하 버전 호환) ───────
 
-    /** 베스트 컷 정리 탭: 그룹에서 '지움'으로 남은 사진 일괄 삭제 */
+    /** 추억 추천 탭: 그룹에서 '정리'로 남은 사진 일괄 삭제 (즐겨찾기 제외) */
     fun startDelete() {
         val targets = deleteTargets(_state.value)
         if (targets.isEmpty()) {
             setMessage("지울 사진이 없습니다.")
             return
         }
-        startDeleteTargets(targets, DeleteOrigin.BEST)
+        startDeleteTargets(targets, DeleteOrigin.MEMORY)
     }
 
-    /** 날짜별 타임라인 탭: 체크한 사진만 골라서 삭제 */
+    /** 날짜별 타임라인 탭: 체크한 사진만 골라서 삭제 (즐겨찾기 제외) */
     fun startTimelineDelete() {
         val st = _state.value
-        val targets = st.allPhotos.filter { it.id in st.timelineSelectedIds }
+        val targets = st.allPhotos.filter { it.id in st.timelineSelectedIds && it.id !in st.favoriteIds }
         if (targets.isEmpty()) {
             setMessage("정리할 사진을 먼저 체크해 주세요.")
             return
@@ -826,11 +1039,14 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
         _state.update { st ->
             val remaining = st.allPhotos.filterNot { it.id in idSet }
-            val filtered = applyFilter(remaining, st.albumId, st.periodDays)
+            val filtered = applyFilter(remaining, st.albumId, st.periodDays, st.yearFilter)
             st.copy(
                 allPhotos = remaining,
                 filteredPhotos = filtered,
                 timelineSelectedIds = st.timelineSelectedIds - idSet,
+                favoriteIds = st.favoriteIds - idSet,
+                ungroupedIds = st.ungroupedIds - idSet,
+                keptIds = st.keptIds - idSet,
                 cachedCount = countCached(filtered)
             )
         }
@@ -844,6 +1060,60 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
 
     fun consumePlan() {
         _state.update { it.copy(pendingPlan = null) }
+    }
+
+    // ── 📚 1년 베스트 앨범 폴더로 모아 담기 (Pictures/베스트앨범_{연도}/) ──────────
+
+    /**
+     * 해당 연도의 ⭐ 즐겨찾기 + 💛 남긴 베스트 컷을 Pictures/베스트앨범_{연도}/ 폴더로 원본 화질 그대로 복사한다.
+     * 원본은 건드리지 않으며, 이미 같은 이름·크기로 담긴 사진은 건너뛴다.
+     */
+    fun startYearExport(year: Int, photos: List<GalleryPhoto>) {
+        if (photos.isEmpty()) {
+            setMessage("이 해에 담을 베스트 컷이 아직 없어요. ⭐ 즐겨찾기하거나 추억 추천 분석을 먼저 해 주세요.")
+            return
+        }
+        if (_state.value.export?.running == true) return
+        _state.update {
+            it.copy(
+                export = ExportState(
+                    year = year,
+                    total = photos.size,
+                    folderLabel = YearAlbumExporter.folderLabel(year),
+                    running = true
+                )
+            )
+        }
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val outcome = YearAlbumExporter.export(app, year, photos) { done, copied, skipped, failed ->
+                _state.update { st ->
+                    st.export?.let { ex ->
+                        st.copy(export = ex.copy(done = done, copied = copied, skipped = skipped, failed = failed))
+                    } ?: st
+                }
+            }
+            _state.update { st ->
+                st.export?.let { ex ->
+                    st.copy(
+                        export = ex.copy(
+                            done = ex.total,
+                            copied = outcome.copied,
+                            skipped = outcome.skipped,
+                            failed = outcome.failed,
+                            running = false,
+                            finished = true,
+                            folderLabel = outcome.folderLabel,
+                            error = outcome.error
+                        )
+                    )
+                } ?: st
+            }
+        }
+    }
+
+    fun dismissExport() {
+        _state.update { it.copy(export = null) }
     }
 
     // ── 메시지 · 자가 점검 ───────────────────────────────────────────────

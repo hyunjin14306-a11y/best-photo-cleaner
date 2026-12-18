@@ -187,6 +187,7 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
         var sumRG2 = 0.0
         var sumYB = 0.0
         var sumYB2 = 0.0
+        var sumRB = 0.0
         var skinTotal = 0
         var skinLumSum = 0.0
         var skinClip = 0
@@ -219,6 +220,8 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
                 sumRG2 += (rg * rg).toDouble()
                 sumYB += yb
                 sumYB2 += (yb * yb).toDouble()
+                // 따뜻한 색감(R-B) 누적 — 추억 추천 신호
+                sumRB += (r - b)
 
                 // 4×4 평균 RGB
                 val cgx = min(GRID - 1, x * GRID / aw)
@@ -263,6 +266,9 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
         val varRG = max(0.0, sumRG2 / n - meanRG * meanRG)
         val varYB = max(0.0, sumYB2 / n - meanYB * meanYB)
         val colorfulM = (sqrt(varRG + varYB) + 0.3 * sqrt(meanRG * meanRG + meanYB * meanYB)).toFloat()
+        // 따뜻한 색감: R-B 평균 차이를 0.5 중심으로 0..1 정규화 (노을·살구빛·아기 피부톤이 높다)
+        val meanRB = (sumRB / n).toFloat()
+        val warmth = clamp01(0.5f + meanRB / 80f)
 
         // 4×4 색상 그리드
         val colorGrid = FloatArray(GRID * GRID * 3)
@@ -446,11 +452,23 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
         var smileSum = 0f
         var smileCnt = 0
         var faceArea = 0f
+        var maxFaceRatio = 0f
+        var facingSum = 0f
+        var facingCnt = 0
         for (face in faces) {
             val bb = face.boundingBox
             val fw = max(0, bb.width()).toFloat() * scaleX
             val fh = max(0, bb.height()).toFloat() * scaleY
-            faceArea += (fw * fh) / n
+            val ratio = (fw * fh) / n
+            faceArea += ratio
+            if (ratio > maxFaceRatio) maxFaceRatio = ratio
+            // 정면 응시도: 좌우로 돌아간 각도(headEulerAngleY)와 갸웃거림(Z)이 작을수록 정면
+            val yaw = abs(face.headEulerAngleY)
+            val roll = abs(face.headEulerAngleZ)
+            val yawScore = clamp01(1f - yaw / 35f)
+            val rollScore = clamp01(1f - roll / 25f)
+            facingSum += yawScore * (0.6f + 0.4f * rollScore)
+            facingCnt++
             face.leftEyeOpenProbability?.let { eyeSum += it; eyeCnt++ }
             face.rightEyeOpenProbability?.let { eyeSum += it; eyeCnt++ }
             face.smilingProbability?.let { smileSum += it; smileCnt++ }
@@ -458,6 +476,8 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
         val eyeAvg: Float? = if (eyeCnt > 0) eyeSum / eyeCnt else null
         val smileAvg: Float? = if (smileCnt > 0) smileSum / smileCnt else null
         faceArea = clamp01(faceArea)
+        val faceAreaRatio = clamp01(maxFaceRatio)
+        val faceFacingFront = if (facingCnt > 0) clamp01(facingSum / facingCnt) else 0f
 
         // 표정 점수: 눈 감으면 큰 감점, 활짝 웃으면 가산점
         val mood: Float
@@ -496,7 +516,10 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
             hasFace = hasFace,
             eyeOpenAvg = eyeAvg,
             smileAvg = smileAvg,
-            faceSharpNorm = fsharpN
+            faceSharpNorm = fsharpN,
+            faceAreaRatio = faceAreaRatio,
+            faceFacingFront = faceFacingFront,
+            warmth = warmth
         )
     }
 

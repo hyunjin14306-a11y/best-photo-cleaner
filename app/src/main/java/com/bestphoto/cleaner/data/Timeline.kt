@@ -58,6 +58,40 @@ object Timeline {
     private fun dateOf(ms: Long, zone: ZoneId): LocalDate? =
         if (ms > 0L) Instant.ofEpochMilli(ms).atZone(zone).toLocalDate() else null
 
+    /** 촬영 시각 → 날짜 키("2026-12-18") 또는 UNKNOWN_KEY */
+    fun dateKeyOf(ms: Long, zone: ZoneId = ZoneId.systemDefault()): String =
+        dateOf(ms, zone)?.toString() ?: UNKNOWN_KEY
+
+    /** 촬영 시각 → "2026년 12월 18일 (금)" 또는 UNKNOWN_TITLE */
+    fun dateTitleOf(ms: Long, zone: ZoneId = ZoneId.systemDefault()): String =
+        dateOf(ms, zone)?.let { title(it) } ?: UNKNOWN_TITLE
+
+    /** 날짜 키("2026-12-18") → 사진 장수 (달력 점·장수 표시용) */
+    fun dayCounts(photos: List<GalleryPhoto>, zone: ZoneId = ZoneId.systemDefault()): Map<String, Int> {
+        val out = HashMap<String, Int>()
+        for (p in photos) {
+            val key = dateKeyOf(p.dateTakenMs, zone)
+            if (key == UNKNOWN_KEY) continue
+            out[key] = (out[key] ?: 0) + 1
+        }
+        return out
+    }
+
+    /**
+     * 월간 달력 42칸(일요일 시작 6주). 1일이 속한 주의 일요일부터 41일 뒤까지의 날짜를 돌려준다.
+     * 앞·뒤 달의 날짜도 실제 LocalDate로 들어 있어 달력 UI에서 흐리게 보여 줄 수 있다.
+     */
+    fun calendarCells(year: Int, month: Int): List<LocalDate> {
+        val first = LocalDate.of(year, month, 1)
+        val offset = first.dayOfWeek.value % 7 // 월=1 … 토=6, 일=0
+        val start = first.minusDays(offset.toLong())
+        return (0 until 42).map { start.plusDays(it.toLong()) }
+    }
+
+    /** built.entries에서 해당 날짜 머리글의 인덱스 (없으면 -1). 달력 날짜 점프에 사용 */
+    fun headerIndex(built: Built, dateKey: String): Int =
+        built.entries.indexOfFirst { it is Entry.Header && it.dateKey == dateKey }
+
     fun build(photos: List<GalleryPhoto>, zone: ZoneId = ZoneId.systemDefault()): Built {
         val sorted = sortedPhotos(photos)
         val entries = ArrayList<Entry>(sorted.size + 16)

@@ -85,4 +85,22 @@ object PhotoGrouping {
         }
         return map.values.toList()
     }
+
+    /**
+     * '비슷한 사진 아님(그룹 풀기)'으로 표시된 항목([ungrouped])은 클러스터링에서 빼서
+     * 각자 낱장 클러스터로 돌려준다. 나머지는 [cluster]와 동일하게 묶는다.
+     */
+    fun <T> clusterWithUngrouped(
+        items: List<ClusteredPhoto<T>>,
+        sens: Sensitivity,
+        ungrouped: (T) -> Boolean
+    ): List<List<ClusteredPhoto<T>>> {
+        if (items.isEmpty()) return emptyList()
+        val grouped = ArrayList<ClusteredPhoto<T>>(items.size)
+        val singles = ArrayList<List<ClusteredPhoto<T>>>()
+        for (it in items) {
+            if (ungrouped(it.item)) singles.add(listOf(it)) else grouped.add(it)
+        }
+        return cluster(grouped, sens) + singles
+    }
 }

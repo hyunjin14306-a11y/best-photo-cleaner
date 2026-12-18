@@ -149,6 +149,10 @@ class FeatureCacheStore(context: Context) {
             if (f.eyeOpenAvg != null) o.put("eye", finite(f.eyeOpenAvg))
             if (f.smileAvg != null) o.put("sm", finite(f.smileAvg))
             o.put("fsn", finite(f.faceSharpNorm))
+            // v1.2.0 추억 추천 신호 (없는 옛 캐시는 decode 에서 보수적 기본값으로 복원)
+            o.put("fa", finite(f.faceAreaRatio))
+            o.put("fr", finite(f.faceFacingFront))
+            o.put("wm", finite(f.warmth))
             return o.toString()
         }
 
@@ -159,6 +163,11 @@ class FeatureCacheStore(context: Context) {
                 val id = o.getLong("id")
                 val mod = o.getLong("mod")
                 val dHash = java.lang.Long.parseUnsignedLong(o.getString("dHash"), 16)
+                val hasFace = o.optInt("hf", 0) == 1
+                // v1.2.0 이전 캐시에는 추억 추천 신호가 없다 → 재분석 없이 쓸 수 있는 보수적 기본값
+                val faceAreaRatio = if (o.has("fa")) o.optDouble("fa", 0.0).toFloat() else if (hasFace) 0.08f else 0f
+                val faceFacingFront = if (o.has("fr")) o.optDouble("fr", 0.0).toFloat() else if (hasFace) 0.70f else 0f
+                val warmth = if (o.has("wm")) o.optDouble("wm", 0.5).toFloat() else 0.5f
                 val features = PhotoFeatures(
                     dHash = dHash,
                     colorGrid = decodeGrid(o.optString("grid", "")),
@@ -176,10 +185,13 @@ class FeatureCacheStore(context: Context) {
                     mood = o.getDouble("mo").toFloat(),
                     groupMood = o.getDouble("gmo").toFloat(),
                     faceCount = o.getInt("fc"),
-                    hasFace = o.optInt("hf", 0) == 1,
+                    hasFace = hasFace,
                     eyeOpenAvg = if (o.has("eye") && !o.isNull("eye")) o.getDouble("eye").toFloat() else null,
                     smileAvg = if (o.has("sm") && !o.isNull("sm")) o.getDouble("sm").toFloat() else null,
-                    faceSharpNorm = o.getDouble("fsn").toFloat()
+                    faceSharpNorm = o.getDouble("fsn").toFloat(),
+                    faceAreaRatio = faceAreaRatio,
+                    faceFacingFront = faceFacingFront,
+                    warmth = warmth
                 )
                 CachedFeature(id, mod, features)
             } catch (_: Throwable) {

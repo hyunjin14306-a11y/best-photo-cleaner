@@ -13,7 +13,7 @@ import java.nio.charset.StandardCharsets
  * - 분석 진행/완료 여부 (앱을 나가도 분석을 이어서 재개하기 위함)
  */
 data class PersistedSession(
-    val tab: String = "BEST",
+    val tab: String = "MEMORY",
     val mode: String = "person",
     val sensitivity: String = "normal",
     val albumId: String? = null,
@@ -22,7 +22,17 @@ data class PersistedSession(
     val keptCustomized: Boolean = false,
     val timelineSelectedIds: List<Long> = emptyList(),
     val analysisInProgress: Boolean = false,
-    val analysisDone: Boolean = false
+    val analysisDone: Boolean = false,
+    /** ⭐ 즐겨찾기한 사진 id — 삭제 대상에서 자동 보호된다 */
+    val favoriteIds: List<Long> = emptyList(),
+    /** 🔓 '비슷한 사진 아님(그룹 풀기)'으로 낱장 처리한 사진 id */
+    val ungroupedIds: List<Long> = emptyList(),
+    /** 추억 추천 묶음 기준: date / folder */
+    val groupBasis: String = "date",
+    /** 사진 보기 크기: feed / two / three */
+    val viewSize: String = "two",
+    /** 연도 필터: 0 = 전체, 예: 2026 */
+    val yearFilter: Int = 0
 )
 
 /** 세션 상태를 앱 내부 저장소(context.filesDir/photo_session.json)에만 저장한다. */
@@ -83,6 +93,11 @@ class SessionStore(context: Context) {
             o.put("timelineSelectedIds", longArray(s.timelineSelectedIds))
             o.put("analysisInProgress", s.analysisInProgress)
             o.put("analysisDone", s.analysisDone)
+            o.put("favoriteIds", longArray(s.favoriteIds))
+            o.put("ungroupedIds", longArray(s.ungroupedIds))
+            o.put("groupBasis", s.groupBasis)
+            o.put("viewSize", s.viewSize)
+            o.put("yearFilter", s.yearFilter)
             return o.toString()
         }
 
@@ -92,7 +107,7 @@ class SessionStore(context: Context) {
                 null
             } else {
                 PersistedSession(
-                    tab = o.optString("tab", "BEST"),
+                    tab = o.optString("tab", "MEMORY"),
                     mode = o.optString("mode", "person"),
                     sensitivity = o.optString("sensitivity", "normal"),
                     albumId = if (o.has("albumId") && !o.isNull("albumId")) o.optString("albumId").takeIf { it.isNotEmpty() } else null,
@@ -101,7 +116,12 @@ class SessionStore(context: Context) {
                     keptCustomized = o.optBoolean("keptCustomized", false),
                     timelineSelectedIds = parseLongs(o.optJSONArray("timelineSelectedIds")),
                     analysisInProgress = o.optBoolean("analysisInProgress", false),
-                    analysisDone = o.optBoolean("analysisDone", false)
+                    analysisDone = o.optBoolean("analysisDone", false),
+                    favoriteIds = parseLongs(o.optJSONArray("favoriteIds")),
+                    ungroupedIds = parseLongs(o.optJSONArray("ungroupedIds")),
+                    groupBasis = o.optString("groupBasis", "date"),
+                    viewSize = o.optString("viewSize", "two"),
+                    yearFilter = o.optInt("yearFilter", 0)
                 )
             }
         } catch (_: Throwable) {

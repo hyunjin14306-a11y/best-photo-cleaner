@@ -38,7 +38,15 @@ data class PhotoFeatures(
     val hasFace: Boolean,
     val eyeOpenAvg: Float?,
     val smileAvg: Float?,
-    val faceSharpNorm: Float
+    val faceSharpNorm: Float,
+
+    // 추억 추천(귀엽고 추억이 될 만한 컷) 신호
+    /** 가장 큰 얼굴 박스 면적 / 사진 전체 면적 (0..1) — 아기·인물이 화면에 크게 담길수록 높다 */
+    val faceAreaRatio: Float,
+    /** 정면 응시도 (0..1) — headEulerAngleY(좌우) · Z(기울기)가 작을수록 1에 가깝다 */
+    val faceFacingFront: Float,
+    /** 따뜻한 색감 (0..1) — R-B 평균 차이를 0.5 중심으로 정규화. 노을·살구빛·아기 피부톤에 높다 */
+    val warmth: Float
 ) {
     override fun equals(other: Any?): Boolean = this === other
     override fun hashCode(): Int = System.identityHashCode(this)

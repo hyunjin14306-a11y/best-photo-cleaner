@@ -9,6 +9,7 @@ import com.bestphoto.cleaner.data.Sensitivity
 import com.bestphoto.cleaner.data.SessionStore
 import com.bestphoto.cleaner.data.ShootMode
 import com.bestphoto.cleaner.data.Timeline
+import com.bestphoto.cleaner.data.YearAlbumExporter
 
 /**
  * 🧪 앱 안에서 바로 돌려 보는 자가 점검.
@@ -133,7 +134,10 @@ object SelfCheck {
                 hasFace = true,
                 eyeOpenAvg = 0.86f,
                 smileAvg = null,
-                faceSharpNorm = 0.59f
+                faceSharpNorm = 0.59f,
+                faceAreaRatio = 0.17f,
+                faceFacingFront = 0.83f,
+                warmth = 0.71f
             )
             val line = FeatureCacheStore.encode(CachedFeature(1234567890123L, 1797000000000L, f))
             val back = FeatureCacheStore.decode(line)
@@ -150,12 +154,13 @@ object SelfCheck {
                 g.sharpTravel == f.sharpTravel && g.colorfulness == f.colorfulness && g.thirds == f.thirds &&
                 g.expo == f.expo && g.expoGroup == f.expoGroup && g.balance == f.balance && g.mood == f.mood &&
                 g.groupMood == f.groupMood && g.faceCount == f.faceCount && g.hasFace == f.hasFace &&
-                g.eyeOpenAvg == f.eyeOpenAvg && g.smileAvg == null && g.faceSharpNorm == f.faceSharpNorm && gridOk
+                g.eyeOpenAvg == f.eyeOpenAvg && g.smileAvg == null && g.faceSharpNorm == f.faceSharpNorm && gridOk &&
+                g.faceAreaRatio == f.faceAreaRatio && g.faceFacingFront == f.faceFacingFront && g.warmth == f.warmth
             results.add(
                 Result(
                     "분석 캐시(특징) 직렬화 왕복",
                     ok,
-                    "dHash(음수 64비트)·48색 격자·표정(null 포함) 왕복 일치=$ok · 사진 1장 ${line.length}바이트"
+                    "dHash(음수 64비트)·48색 격자·표정(null 포함)·얼굴 면적/정면/따뜻함 왕복 일치=$ok · 사진 1장 ${line.length}바이트"
                 )
             )
         }
@@ -172,7 +177,12 @@ object SelfCheck {
                 keptCustomized = true,
                 timelineSelectedIds = listOf(4L, 5L),
                 analysisInProgress = true,
-                analysisDone = false
+                analysisDone = false,
+                favoriteIds = listOf(7L, 8L, 9000000001L),
+                ungroupedIds = listOf(9L, 10L),
+                groupBasis = "folder",
+                viewSize = "feed",
+                yearFilter = 2026
             )
             val back = SessionStore.parse(SessionStore.encode(s))
             val ok = back == s
@@ -180,9 +190,19 @@ object SelfCheck {
                 Result(
                     "이어하기 세션 직렬화 왕복",
                     ok,
-                    "탭·모드·민감도·앨범·남길 사진·타임라인 선택·진행 플래그 일치=$ok"
+                    "탭·모드·민감도·앨범·남길 사진·타임라인 선택·진행 플래그·즐겨찾기·그룹풀기·묶음기준·보기크기·연도필터 일치=$ok"
                 )
             )
+        }
+
+        // 9-1) 구버전(v1.1.0) 세션에 새 필드가 없어도 기본값으로 안전하게 읽힌다
+        run {
+            val old = """{"v":1,"tab":"BEST","mode":"person","sensitivity":"normal","albumId":null,"periodDays":0,"keptIds":[1],"keptCustomized":true,"timelineSelectedIds":[2],"analysisInProgress":false,"analysisDone":true}"""
+            val back = SessionStore.parse(old)
+            val ok = back != null && back.tab == "BEST" && back.keptIds == listOf(1L) &&
+                back.favoriteIds.isEmpty() && back.ungroupedIds.isEmpty() &&
+                back.groupBasis == "date" && back.viewSize == "two" && back.yearFilter == 0
+            results.add(Result("v1.1.0 세션 하위 호환", ok, "옛 세션 → 즐겨찾기/그룹풀기 빈 값 · 날짜별 · 2열 · 연도 전체 기본값"))
         }
 
         // 10) 날짜별 타임라인: 날짜 그룹·제목(yyyy년 M월 d일 (E))·월별 점프 인덱스
@@ -236,6 +256,157 @@ object SelfCheck {
             )
         }
 
+        // 11) 추억 추천 점수: 크고 정면인 환한 아기 얼굴 > 작게 돌아간 눈 감은 얼굴
+        run {
+            val cute = baseFeatures(
+                hasFace = true, faceAreaRatio = 0.22f, faceFacingFront = 0.95f,
+                smileAvg = 0.92f, eyeOpenAvg = 0.90f, warmth = 0.8f, sharp = 0.8f
+            )
+            val dull = baseFeatures(
+                hasFace = true, faceAreaRatio = 0.03f, faceFacingFront = 0.15f,
+                smileAvg = 0.05f, eyeOpenAvg = 0.10f, warmth = 0.3f, sharp = 0.8f
+            )
+            val sCute = PhotoScoring.memorableScore(cute)
+            val sDull = PhotoScoring.memorableScore(dull)
+            val warmScene = baseFeatures(hasFace = false, warmth = 0.85f, colorfulness = 0.7f)
+            val flatScene = baseFeatures(hasFace = false, warmth = 0.2f, colorfulness = 0.15f)
+            val sWarm = PhotoScoring.memorableScore(warmScene)
+            val sFlat = PhotoScoring.memorableScore(flatScene)
+            val ok = sCute > sDull + 25f && sWarm > sFlat + 10f && sCute in 0f..100f
+            results.add(
+                Result(
+                    "추억 추천 점수(귀엽고 추억될 컷)",
+                    ok,
+                    "큰 정면 미소=${fmt(sCute)} vs 작고 눈감음=${fmt(sDull)} · 따뜻한 풍경=${fmt(sWarm)} vs 칙칙함=${fmt(sFlat)}"
+                )
+            )
+        }
+
+        // 12) 감성 배지: 직관적인 이모지 배지가 조건에 맞게 붙는다
+        run {
+            val f = baseFeatures(
+                hasFace = true, faceAreaRatio = 0.2f, faceFacingFront = 0.9f,
+                smileAvg = 0.85f, eyeOpenAvg = 0.88f, warmth = 0.8f, sharp = 0.8f
+            )
+            val badges = PhotoScoring.memoryBadges(f, sharpest = true, isTop = true)
+            val joined = badges.joinToString(" | ")
+            val ok = badges.first() == "💛 추억 추천" &&
+                badges.any { it.contains("환한 미소") } &&
+                badges.any { it.contains("또렷한 눈 맞춤") } &&
+                badges.any { it.contains("화사한 색감") } &&
+                badges.any { it.contains("가장 또렷") } &&
+                badges.none { it.any(Char::isDigit) } // 숫자 점수 없이 직관적
+            results.add(Result("감성 추억 배지", ok, joined))
+        }
+
+        // 13) 즐겨찾기 보호 & 그룹 선택 상태 (추천만 / 모두 남김 / 직접)
+        run {
+            val group = listOf(1L, 2L, 3L)
+            val fav = setOf(2L)
+            val kept = setOf(1L, 2L) // 추천 컷 1 + 즐겨찾기 2
+            val del = MemoryRecommendation.deleteCandidates(group, kept, fav)
+            val protectedKeep = MemoryRecommendation.deleteCandidates(group, setOf(1L), setOf(2L, 3L))
+            val choiceRec = MemoryRecommendation.choiceOf(group, kept, fav, recommendedId = 1L)
+            val choiceAll = MemoryRecommendation.choiceOf(group, setOf(1L, 2L, 3L), fav, recommendedId = 1L)
+            val choiceManual = MemoryRecommendation.choiceOf(group, setOf(2L, 3L), fav, recommendedId = 1L)
+            val keepOnlySet = MemoryRecommendation.keepOnly(group, 3L, fav)
+            val ok = del == listOf(3L) && protectedKeep.isEmpty() &&
+                choiceRec == MemoryRecommendation.GroupChoice.RECOMMENDED_ONLY &&
+                choiceAll == MemoryRecommendation.GroupChoice.KEEP_ALL &&
+                choiceManual == MemoryRecommendation.GroupChoice.MANUAL &&
+                keepOnlySet == setOf(3L, 2L) &&
+                MemoryRecommendation.selectableIds(group, fav) == listOf(1L, 3L)
+            results.add(
+                Result(
+                    "⭐ 즐겨찾기 삭제 보호·그룹 선택",
+                    ok,
+                    "정리 후보=$del · 즐겨찾기 제외=$protectedKeep · 상태=추천만/모두남김/직접 · 이 사진만+즐겨찾기=$keepOnlySet"
+                )
+            )
+        }
+
+        // 14) 🔓 비슷한 사진 아님(그룹 풀기): 묶음에서 빼면 낱장으로 분리된다
+        run {
+            val a1 = ClusteredPhoto("A1", 10_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL))
+            val a2 = ClusteredPhoto("A2", 12_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0EL))
+            val a3 = ClusteredPhoto("A3", 14_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0DL))
+            val clusters = PhotoGrouping.clusterWithUngrouped(listOf(a1, a2, a3), Sensitivity.NORMAL) { it == "A2" }
+            val sizes = clusters.map { it.size }.sorted()
+            val ok = clusters.size == 2 && sizes == listOf(1, 2) &&
+                clusters.any { it.size == 1 && it[0].item == "A2" }
+            results.add(Result("🔓 그룹 풀기(비슷한 사진 아님)", ok, "3장 중 1장 풀기 → 클러스터 크기 $sizes"))
+        }
+
+        // 15) 📅 달력 점프: 42칸(일요일 시작)·날짜별 장수·날짜 머리글 인덱스
+        run {
+            val zone = java.time.ZoneId.of("Asia/Seoul")
+            fun ms(y: Int, mo: Int, d: Int, h: Int): Long =
+                java.time.LocalDateTime.of(y, mo, d, h, 0).atZone(zone).toInstant().toEpochMilli()
+            fun gp(id: Long, t: Long) = GalleryPhoto(
+                id = id, uri = Uri.parse("content://test/$id"), displayName = "p$id.jpg",
+                dateTakenMs = t, dateModifiedMs = t, bucketId = "b", bucketName = "카메라",
+                width = 10, height = 10, sizeBytes = 1000L, mimeType = "image/jpeg"
+            )
+            val photos = listOf(
+                gp(1, ms(2026, 12, 18, 9)),
+                gp(2, ms(2026, 12, 18, 10)),
+                gp(3, ms(2026, 12, 1, 8)),
+                gp(4, ms(2026, 11, 20, 8))
+            )
+            val built = Timeline.build(photos, zone)
+            val cells = Timeline.calendarCells(2026, 12)
+            val counts = Timeline.dayCounts(photos, zone)
+            val idx = Timeline.headerIndex(built, "2026-12-01")
+            val dec1Index = cells.indexOf(java.time.LocalDate.of(2026, 12, 1))
+            val ok = cells.size == 42 &&
+                cells.first().dayOfWeek == java.time.DayOfWeek.SUNDAY &&
+                cells.first().plusDays(41) == cells.last() &&
+                dec1Index >= 0 && cells[dec1Index] == java.time.LocalDate.of(2026, 12, 1) &&
+                counts["2026-12-18"] == 2 && counts["2026-12-01"] == 1 && counts["2026-11-20"] == 1 &&
+                idx == 3 && Timeline.headerIndex(built, "2020-01-01") == -1 &&
+                Timeline.dateTitleOf(ms(2026, 12, 18, 9), zone) == "2026년 12월 18일 (금)"
+            results.add(
+                Result(
+                    "📅 달력 날짜 점프·날짜별 장수",
+                    ok,
+                    "42칸 일요일 시작 · 12/1 위치=$dec1Index · 날짜별 장수 18일=${counts["2026-12-18"]}·1일=${counts["2026-12-01"]} · 머리글 인덱스=$idx"
+                )
+            )
+        }
+
+        // 16) 📚 연도(1년) 단위 분류·베스트 앨범 폴더 내보내기 규칙
+        run {
+            val zone = java.time.ZoneId.of("Asia/Seoul")
+            fun ms(y: Int, mo: Int, d: Int): Long =
+                java.time.LocalDateTime.of(y, mo, d, 12, 0).atZone(zone).toInstant().toEpochMilli()
+            fun gp(id: Long, t: Long) = GalleryPhoto(
+                id = id, uri = Uri.parse("content://test/$id"), displayName = "IMG_$id.jpg",
+                dateTakenMs = t, dateModifiedMs = t, bucketId = "b", bucketName = "카메라",
+                width = 10, height = 10, sizeBytes = 1000L, mimeType = "image/jpeg"
+            )
+            val photos = listOf(
+                gp(1, ms(2026, 12, 18)), gp(2, ms(2026, 1, 1)),
+                gp(3, ms(2025, 6, 1)), gp(4, ms(2024, 3, 2))
+            )
+            val y2026 = YearAlbumExporter.filterByYear(photos, 2026)
+            val y2025 = YearAlbumExporter.filterByYear(photos, 2025)
+            val all = YearAlbumExporter.filterByYear(photos, null)
+            val ok = YearAlbumExporter.yearOf(ms(2026, 12, 18), zone) == 2026 &&
+                YearAlbumExporter.yearOf(0L) == 0 &&
+                y2026.map { it.id } == listOf(1L, 2L) && y2025.map { it.id } == listOf(3L) && all.size == 4 &&
+                YearAlbumExporter.folderName(2026) == "베스트앨범_2026" &&
+                YearAlbumExporter.folderLabel(2026) == "Pictures/베스트앨범_2026/" &&
+                YearAlbumExporter.withSuffix("IMG_0001.jpg", 2) == "IMG_0001_2.jpg" &&
+                YearAlbumExporter.withSuffix("noext", 1) == "noext_1"
+            results.add(
+                Result(
+                    "📚 연도별 분류·베스트앨범 폴더",
+                    ok,
+                    "2026년 ${y2026.size}장(전체 ${all.size}장 중) · 폴더 '${YearAlbumExporter.folderLabel(2026)}' · 중복이름 보정 '${YearAlbumExporter.withSuffix("IMG_0001.jpg", 2)}'"
+                )
+            )
+        }
+
         return results
     }
 
@@ -246,18 +417,25 @@ object SelfCheck {
         colorOffset: Float = 0f,
         mood: Float = 0.5f,
         colorfulness: Float = 0.5f,
-        thirds: Float = 0.5f
+        thirds: Float = 0.5f,
+        hasFace: Boolean = true,
+        faceAreaRatio: Float = 0.10f,
+        faceFacingFront: Float = 0.75f,
+        warmth: Float = 0.5f,
+        smileAvg: Float? = 0.5f,
+        eyeOpenAvg: Float? = 0.8f,
+        sharp: Float = 0.6f
     ): PhotoFeatures {
         val grid = FloatArray(48) { i -> (40f + (i % 7) * 20f + colorOffset).coerceAtMost(255f) }
         return PhotoFeatures(
             dHash = dHash,
             colorGrid = grid,
-            sharpCenter = 0.6f,
-            sharpWhole = 0.6f,
-            sharpHalf = 0.6f,
-            sharpPerson = 0.6f,
-            sharpGroup = 0.6f,
-            sharpTravel = 0.6f,
+            sharpCenter = sharp,
+            sharpWhole = sharp,
+            sharpHalf = sharp,
+            sharpPerson = sharp,
+            sharpGroup = sharp,
+            sharpTravel = sharp,
             colorfulness = colorfulness,
             thirds = thirds,
             expo = 0.7f,
@@ -265,11 +443,14 @@ object SelfCheck {
             balance = 0.6f,
             mood = mood,
             groupMood = 0.6f,
-            faceCount = 1,
-            hasFace = true,
-            eyeOpenAvg = 0.8f,
-            smileAvg = 0.5f,
-            faceSharpNorm = 0.6f
+            faceCount = if (hasFace) 1 else 0,
+            hasFace = hasFace,
+            eyeOpenAvg = eyeOpenAvg,
+            smileAvg = smileAvg,
+            faceSharpNorm = sharp,
+            faceAreaRatio = faceAreaRatio,
+            faceFacingFront = faceFacingFront,
+            warmth = warmth
         )
     }
 }
