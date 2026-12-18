@@ -32,7 +32,9 @@ data class PersistedSession(
     /** 사진 보기 크기: feed / two / three */
     val viewSize: String = "two",
     /** 연도 필터: 0 = 전체, 예: 2026 */
-    val yearFilter: Int = 0
+    val yearFilter: Int = 0,
+    /** 🚫 정리 제외 폴더(bucketName) — 이 폴더의 사진은 추천·삭제 대상에서 완전히 빠진다 */
+    val excludedBuckets: List<String> = emptyList()
 )
 
 /** 세션 상태를 앱 내부 저장소(context.filesDir/photo_session.json)에만 저장한다. */
@@ -98,6 +100,7 @@ class SessionStore(context: Context) {
             o.put("groupBasis", s.groupBasis)
             o.put("viewSize", s.viewSize)
             o.put("yearFilter", s.yearFilter)
+            o.put("excludedBuckets", JSONArray(s.excludedBuckets))
             return o.toString()
         }
 
@@ -121,7 +124,11 @@ class SessionStore(context: Context) {
                     ungroupedIds = parseLongs(o.optJSONArray("ungroupedIds")),
                     groupBasis = o.optString("groupBasis", "date"),
                     viewSize = o.optString("viewSize", "two"),
-                    yearFilter = o.optInt("yearFilter", 0)
+                    yearFilter = o.optInt("yearFilter", 0),
+                    excludedBuckets = runCatching {
+                        val arr = o.optJSONArray("excludedBuckets") ?: JSONArray()
+                        (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotEmpty() } }
+                    }.getOrDefault(emptyList())
                 )
             }
         } catch (_: Throwable) {

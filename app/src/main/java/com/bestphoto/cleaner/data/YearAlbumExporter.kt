@@ -47,11 +47,20 @@ object YearAlbumExporter {
     /** 갤러리에 보이는 폴더 이름 */
     fun folderName(year: Int): String = "베스트앨범_$year"
 
+    /** 📚 N년 500장(또는 300장) 앨범 폴더 이름: 베스트앨범_2024_500 */
+    fun pickFolderName(year: Int, limit: Int): String = "베스트앨범_${year}_$limit"
+
     /** Pictures 기준 상대 경로 (trailing slash 없음) */
     fun relativePath(year: Int): String = "${Environment.DIRECTORY_PICTURES}/${folderName(year)}"
 
+    /** 폴더 이름을 직접 지정한 Pictures 상대 경로 */
+    fun relativePathFor(folder: String): String = "${Environment.DIRECTORY_PICTURES}/$folder"
+
     /** 화면에 보여 줄 폴더 표시: Pictures/베스트앨범_2026/ */
     fun folderLabel(year: Int): String = "Pictures/${folderName(year)}/"
+
+    /** 폴더 이름을 직접 지정한 표시: Pictures/베스트앨범_2024_500/ */
+    fun folderLabelFor(folder: String): String = "Pictures/$folder/"
 
     /** 같은 이름이 이미 있을 때 번호를 붙인 파일명: IMG_1.jpg → IMG_1_2.jpg */
     fun withSuffix(displayName: String, index: Int): String {
@@ -69,15 +78,16 @@ object YearAlbumExporter {
         context: Context,
         year: Int,
         photos: List<GalleryPhoto>,
-        onProgress: (done: Int, copied: Int, skipped: Int, failed: Int) -> Unit
+        onProgress: (done: Int, copied: Int, skipped: Int, failed: Int) -> Unit,
+        folder: String = folderName(year)
     ): Outcome = withContext(Dispatchers.IO) {
-        val label = folderLabel(year)
+        val label = folderLabelFor(folder)
         if (photos.isEmpty()) return@withContext Outcome(0, 0, 0, label, "담을 사진이 없어요.")
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                exportQ(context.applicationContext, year, photos, label, onProgress)
+                exportQ(context.applicationContext, year, folder, photos, label, onProgress)
             } else {
-                exportLegacy(context.applicationContext, year, photos, label, onProgress)
+                exportLegacy(context.applicationContext, directoryFolder = folder, photos = photos, label = label, onProgress = onProgress)
             }
         } catch (t: Throwable) {
             Outcome(0, 0, photos.size, label, t.message ?: "복사 중 오류가 났어요.")
@@ -89,13 +99,14 @@ object YearAlbumExporter {
     private fun exportQ(
         context: Context,
         year: Int,
+        folder: String,
         photos: List<GalleryPhoto>,
         label: String,
         onProgress: (Int, Int, Int, Int) -> Unit
     ): Outcome {
         val resolver = context.contentResolver
         val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        val rel = relativePath(year) + "/"
+        val rel = relativePathFor(folder) + "/"
 
         // 이미 폴더에 같은 이름·크기로 담긴 사진은 건너뛴다 (반복 내보내기 중복 방지)
         val existing = HashMap<String, Long>()
@@ -184,7 +195,7 @@ object YearAlbumExporter {
 
     private fun exportLegacy(
         context: Context,
-        year: Int,
+        directoryFolder: String,
         photos: List<GalleryPhoto>,
         label: String,
         onProgress: (Int, Int, Int, Int) -> Unit
@@ -197,7 +208,7 @@ object YearAlbumExporter {
         }
         @Suppress("DEPRECATION")
         val pictures = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-        val dir = File(pictures, folderName(year))
+        val dir = File(pictures, directoryFolder)
         if (!dir.exists() && !dir.mkdirs()) {
             return Outcome(0, 0, photos.size, label, "앨범 폴더를 만들 수 없어요. 저장공간 권한을 확인해 주세요.")
         }

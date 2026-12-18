@@ -182,7 +182,8 @@ object SelfCheck {
                 ungroupedIds = listOf(9L, 10L),
                 groupBasis = "folder",
                 viewSize = "feed",
-                yearFilter = 2026
+                yearFilter = 2026,
+                excludedBuckets = listOf("EPIK", "Screenshots")
             )
             val back = SessionStore.parse(SessionStore.encode(s))
             val ok = back == s
@@ -190,7 +191,7 @@ object SelfCheck {
                 Result(
                     "이어하기 세션 직렬화 왕복",
                     ok,
-                    "탭·모드·민감도·앨범·남길 사진·타임라인 선택·진행 플래그·즐겨찾기·그룹풀기·묶음기준·보기크기·연도필터 일치=$ok"
+                    "탭·모드·민감도·앨범·남길 사진·타임라인 선택·진행 플래그·즐겨찾기·그룹풀기·묶음기준·보기크기·연도필터·🚫제외폴더 일치=$ok"
                 )
             )
         }
@@ -201,8 +202,9 @@ object SelfCheck {
             val back = SessionStore.parse(old)
             val ok = back != null && back.tab == "BEST" && back.keptIds == listOf(1L) &&
                 back.favoriteIds.isEmpty() && back.ungroupedIds.isEmpty() &&
-                back.groupBasis == "date" && back.viewSize == "two" && back.yearFilter == 0
-            results.add(Result("v1.1.0 세션 하위 호환", ok, "옛 세션 → 즐겨찾기/그룹풀기 빈 값 · 날짜별 · 2열 · 연도 전체 기본값"))
+                back.groupBasis == "date" && back.viewSize == "two" && back.yearFilter == 0 &&
+                back.excludedBuckets.isEmpty()
+            results.add(Result("v1.1.0 세션 하위 호환", ok, "옛 세션 → 즐겨찾기/그룹풀기/제외폴더 빈 값 · 날짜별 · 2열 · 연도 전체 기본값"))
         }
 
         // 10) 날짜별 타임라인: 날짜 그룹·제목(yyyy년 M월 d일 (E))·월별 점프 인덱스
@@ -403,6 +405,66 @@ object SelfCheck {
                     "📚 연도별 분류·베스트앨범 폴더",
                     ok,
                     "2026년 ${y2026.size}장(전체 ${all.size}장 중) · 폴더 '${YearAlbumExporter.folderLabel(2026)}' · 중복이름 보정 '${YearAlbumExporter.withSuffix("IMG_0001.jpg", 2)}'"
+                )
+            )
+        }
+
+        // 17) 📚 연도 500장 앨범 추천: 즐겨찾기 우선 · 묶음 대표 1장 · 1~12월 균형 · 최대 장수
+        run {
+            val zone = java.time.ZoneId.of("Asia/Seoul")
+            fun ms(y: Int, mo: Int, d: Int): Long =
+                java.time.LocalDateTime.of(y, mo, d, 12, 0).atZone(zone).toInstant().toEpochMilli()
+
+            val rows = ArrayList<YearAlbumPicker.Row>()
+            var pid = 1L
+            fun addGroup(month: Int, topScore: Float) {
+                val gid = pid
+                val t = ms(2024, month, 10)
+                rows.add(YearAlbumPicker.Row(pid++, t, topScore, false, gid, true, 2))
+                rows.add(YearAlbumPicker.Row(pid++, t + 1000L, topScore - 30f, false, gid, false, 2))
+            }
+            // 1월에 고득점 그룹 30개 몰림, 2~12월은 각 2그룹씩
+            for (i in 0 until 30) addGroup(1, 90f - i)
+            for (m in 2..12) for (i in 0 until 2) addGroup(m, 40f + i)
+            // 즐겨찾기: 5월 한 그룹의 두 장 모두 + 9월 그룹 대표 1장
+            val mayOffset = 60 + (5 - 2) * 4
+            rows[mayOffset] = rows[mayOffset].copy(isFavorite = true)
+            rows[mayOffset + 1] = rows[mayOffset + 1].copy(isFavorite = true)
+            val sepOffset = 60 + (9 - 2) * 4
+            rows[sepOffset] = rows[sepOffset].copy(isFavorite = true)
+
+            val res = YearAlbumPicker.pick(YearAlbumPicker.buildCandidates(rows, zone), 2024, limit = 24)
+            val pickIds = res.picks.map { it.photoId }.toSet()
+            val byGroup = rows.groupBy { it.groupId }
+            val groupOk = byGroup.values.all { g ->
+                val n = g.count { it.photoId in pickIds }
+                if (g.any { it.isFavorite }) n in 1..2 else n <= 1
+            }
+            val allMonths = (1..12).all { (res.monthCounts[it] ?: 0) >= 1 }
+            val favCount = res.picks.count { YearAlbumPicker.Reason.FAVORITE in it.reasons }
+            val ok = res.picks.size == 24 && favCount == 3 && res.favoriteIncluded == 3 &&
+                allMonths && (res.monthCounts[1] ?: 0) >= 2 && groupOk &&
+                res.duplicateSkipped > 0 &&
+                YearAlbumPicker.LIMITS.contains(YearAlbumPicker.DEFAULT_LIMIT)
+            results.add(
+                Result(
+                    "📚 연도 균형 앨범 추천(최대 500장)",
+                    ok,
+                    "후보 ${rows.size}장·24장 요청 → ${res.picks.size}장(⭐${favCount}) · 월할당 ${res.perMonthQuota} · 12개월 모두≥1=$allMonths · 1월 ${res.monthCounts[1] ?: 0}장 · 중복제외 ${res.duplicateSkipped} · 묶음당≤1(즐겨찾기 묶음 제외)=$groupOk"
+                )
+            )
+        }
+
+        // 18) 📚 500장 앨범 폴더 이름 규칙
+        run {
+            val ok = YearAlbumExporter.pickFolderName(2024, 500) == "베스트앨범_2024_500" &&
+                YearAlbumExporter.pickFolderName(2024, 300) == "베스트앨범_2024_300" &&
+                YearAlbumExporter.folderLabelFor(YearAlbumExporter.pickFolderName(2024, 500)) == "Pictures/베스트앨범_2024_500/"
+            results.add(
+                Result(
+                    "📚 500장 앨범 폴더 경로",
+                    ok,
+                    "폴더 '${YearAlbumExporter.pickFolderName(2024, 500)}' → '${YearAlbumExporter.folderLabelFor(YearAlbumExporter.pickFolderName(2024, 500))}'"
                 )
             )
         }

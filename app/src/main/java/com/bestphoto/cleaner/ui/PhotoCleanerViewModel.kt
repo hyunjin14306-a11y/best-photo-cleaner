@@ -74,10 +74,11 @@ data class PhotoGroupUi(
 
 enum class Phase { NEEDS_SCAN, ANALYZING, RESULT }
 
-/** 메인 화면 상단 3개 탭 */
+/** 메인 화면 상단 4개 탭 (v1.3.0 — 독립 📅 달력 탭 신설) */
 enum class HomeTab(val label: String) {
-    MEMORY("✨ 추억 추천"),
-    TIMELINE("📅 타임라인"),
+    MEMORY("✨ 추천"),
+    CALENDAR("📅 달력"),
+    TIMELINE("🕒 타임라인"),
     FAVORITES("⭐ 즐겨찾기");
 
     companion object {
@@ -103,6 +104,8 @@ sealed interface DeletePlan {
 /** 📚 1년 베스트 앨범 폴더 내보내기 진행/결과 상태 */
 data class ExportState(
     val year: Int,
+    /** 내보내기 종류 태그: "year-2024" / "pick-2024-500" */
+    val tag: String = "",
     val total: Int = 0,
     val done: Int = 0,
     val copied: Int = 0,
@@ -125,6 +128,8 @@ data class UiState(
     val periodDays: Int = 0,
     /** 연도 필터 (null = 전체, 예: 2026) */
     val yearFilter: Int? = null,
+    /** 🚫 정리 제외 폴더(bucketName) — 이 폴더의 사진은 추천·타임라인·삭제 대상에서 완전히 빠진다 */
+    val excludedBuckets: Set<String> = emptySet(),
     val tab: HomeTab = HomeTab.MEMORY,
     val phase: Phase = Phase.NEEDS_SCAN,
     val progressDone: Int = 0,
@@ -206,6 +211,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 albumId = saved.albumId,
                 periodDays = saved.periodDays,
                 yearFilter = saved.yearFilter.takeIf { it > 0 },
+                excludedBuckets = saved.excludedBuckets.toSet(),
                 tab = HomeTab.fromKey(saved.tab),
                 timelineSelectedIds = saved.timelineSelectedIds.filterTo(HashSet()) { it !in favorites },
                 favoriteIds = favorites,
@@ -303,7 +309,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             ungroupedIds = st.ungroupedIds.toList(),
             groupBasis = st.groupBasis.key,
             viewSize = st.viewSize.key,
-            yearFilter = st.yearFilter ?: 0
+            yearFilter = st.yearFilter ?: 0,
+            excludedBuckets = st.excludedBuckets.toList()
         )
     }
 
@@ -359,7 +366,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             _state.update { st ->
                 val album = st.albumId?.takeIf { id -> photos.any { it.bucketId == id } }
                 val year = st.yearFilter?.takeIf { y -> photos.any { YearAlbumExporter.yearOf(it.dateTakenMs) == y } }
-                val filtered = applyFilter(photos, album, st.periodDays, year)
+                val filtered = applyFilter(photos, album, st.periodDays, year, st.excludedBuckets)
                 val cached = countCached(filtered)
                 filteredNow = filtered
                 cachedNow = cached
@@ -425,12 +432,15 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         photos: List<GalleryPhoto>,
         albumId: String?,
         periodDays: Int,
-        yearFilter: Int? = null
+        yearFilter: Int? = null,
+        excludedBuckets: Set<String> = emptySet()
     ): List<GalleryPhoto> {
         val cutoff = if (periodDays > 0) System.currentTimeMillis() - periodDays * 86_400_000L else 0L
         val byYear = YearAlbumExporter.filterByYear(photos, yearFilter)
         return byYear.filter { p ->
-            (albumId == null || p.bucketId == albumId) && (cutoff == 0L || p.dateTakenMs >= cutoff)
+            p.bucketName !in excludedBuckets &&
+                (albumId == null || p.bucketId == albumId) &&
+                (cutoff == 0L || p.dateTakenMs >= cutoff)
         }
     }
 
@@ -469,7 +479,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     fun setAlbum(albumId: String?) {
         if (_state.value.albumId == albumId) return
         resetForFilter { st ->
-            val filtered = applyFilter(st.allPhotos, albumId, st.periodDays, st.yearFilter)
+            val filtered = applyFilter(st.allPhotos, albumId, st.periodDays, st.yearFilter, st.excludedBuckets)
             st.copy(albumId = albumId, filteredPhotos = filtered)
         }
     }
@@ -477,7 +487,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     fun setPeriodDays(days: Int) {
         if (_state.value.periodDays == days) return
         resetForFilter { st ->
-            val filtered = applyFilter(st.allPhotos, st.albumId, days, st.yearFilter)
+            val filtered = applyFilter(st.allPhotos, st.albumId, days, st.yearFilter, st.excludedBuckets)
             st.copy(periodDays = days, filteredPhotos = filtered)
         }
     }
@@ -486,9 +496,22 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     fun setYearFilter(year: Int?) {
         if (_state.value.yearFilter == year) return
         resetForFilter { st ->
-            val filtered = applyFilter(st.allPhotos, st.albumId, st.periodDays, year)
+            val filtered = applyFilter(st.allPhotos, st.albumId, st.periodDays, year, st.excludedBuckets)
             st.copy(yearFilter = year, filteredPhotos = filtered)
         }
+    }
+
+    /** 🚫 정리 제외 폴더 지정 — 제외한 폴더 사진은 추천·타임라인·500장 앨범·삭제 후보에서 완전히 빠진다 */
+    fun setExcludedBuckets(buckets: Set<String>) {
+        if (_state.value.excludedBuckets == buckets) return
+        resetForFilter { st ->
+            val filtered = applyFilter(st.allPhotos, st.albumId, st.periodDays, st.yearFilter, buckets)
+            st.copy(excludedBuckets = buckets, filteredPhotos = filtered)
+        }
+        setMessage(
+            if (buckets.isEmpty()) "🚫 폴더 제외를 모두 해제했어요."
+            else "🚫 제외 폴더 ${buckets.size}개 — 이 폴더 사진은 정리·삭제 대상에서 빠져요."
+        )
     }
 
     private fun resetForFilter(transform: (UiState) -> UiState) {
@@ -909,7 +932,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     /** 날짜별 타임라인 탭: 체크한 사진만 골라서 삭제 (즐겨찾기 제외) */
     fun startTimelineDelete() {
         val st = _state.value
-        val targets = st.allPhotos.filter { it.id in st.timelineSelectedIds && it.id !in st.favoriteIds }
+        val targets = st.allPhotos.filter {
+            it.id in st.timelineSelectedIds && it.id !in st.favoriteIds && it.bucketName !in st.excludedBuckets
+        }
         if (targets.isEmpty()) {
             setMessage("정리할 사진을 먼저 체크해 주세요.")
             return
@@ -1039,7 +1064,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
         _state.update { st ->
             val remaining = st.allPhotos.filterNot { it.id in idSet }
-            val filtered = applyFilter(remaining, st.albumId, st.periodDays, st.yearFilter)
+            val filtered = applyFilter(remaining, st.albumId, st.periodDays, st.yearFilter, st.excludedBuckets)
             st.copy(
                 allPhotos = remaining,
                 filteredPhotos = filtered,
@@ -1069,6 +1094,20 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
      * 원본은 건드리지 않으며, 이미 같은 이름·크기로 담긴 사진은 건너뛴다.
      */
     fun startYearExport(year: Int, photos: List<GalleryPhoto>) {
+        startAlbumExport(tag = "year-$year", year = year, photos = photos, folder = YearAlbumExporter.folderName(year))
+    }
+
+    /** 📚 {연도}년 500장(300장) 앨범 추천 → Pictures/베스트앨범_{연도}_{장수}/ 폴더로 원본 화질 복사 */
+    fun startPickExport(year: Int, limit: Int, photos: List<GalleryPhoto>) {
+        startAlbumExport(
+            tag = "pick-$year-$limit",
+            year = year,
+            photos = photos,
+            folder = YearAlbumExporter.pickFolderName(year, limit)
+        )
+    }
+
+    private fun startAlbumExport(tag: String, year: Int, photos: List<GalleryPhoto>, folder: String) {
         if (photos.isEmpty()) {
             setMessage("이 해에 담을 베스트 컷이 아직 없어요. ⭐ 즐겨찾기하거나 추억 추천 분석을 먼저 해 주세요.")
             return
@@ -1078,21 +1117,22 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             it.copy(
                 export = ExportState(
                     year = year,
+                    tag = tag,
                     total = photos.size,
-                    folderLabel = YearAlbumExporter.folderLabel(year),
+                    folderLabel = YearAlbumExporter.folderLabelFor(folder),
                     running = true
                 )
             )
         }
         val app = getApplication<Application>()
         viewModelScope.launch {
-            val outcome = YearAlbumExporter.export(app, year, photos) { done, copied, skipped, failed ->
+            val outcome = YearAlbumExporter.export(app, year, photos, onProgress = { done, copied, skipped, failed ->
                 _state.update { st ->
                     st.export?.let { ex ->
                         st.copy(export = ex.copy(done = done, copied = copied, skipped = skipped, failed = failed))
                     } ?: st
                 }
-            }
+            }, folder = folder)
             _state.update { st ->
                 st.export?.let { ex ->
                     st.copy(
