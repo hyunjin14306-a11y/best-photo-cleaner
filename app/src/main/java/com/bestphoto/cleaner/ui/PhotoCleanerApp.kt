@@ -196,62 +196,70 @@ private fun PermissionScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .safeDrawingPadding()
-            .padding(horizontal = 24.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
+            .padding(horizontal = 24.dp, vertical = 16.dp)
     ) {
-        Box(
+        Column(
             modifier = Modifier
-                .size(88.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.primaryContainer),
-            contentAlignment = Alignment.Center
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("📸", fontSize = 40.sp)
-        }
-        Spacer(Modifier.height(18.dp))
-        Text(
-            "베스트 사진 정리기",
-            fontSize = 26.sp,
-            fontWeight = FontWeight.ExtraBold,
-            color = MaterialTheme.colorScheme.onBackground
-        )
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "아기·가족·여행 사진 중 가장 잘 나온 베스트 컷만 남기고\n나머지는 실제로 정리해요.",
-            fontSize = 14.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            lineHeight = 20.sp
-        )
-        Spacer(Modifier.height(20.dp))
-
-        Card(
-            shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            Box(
+                modifier = Modifier
+                    .size(76.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center
             ) {
-                PermissionBullet("🖼️", "갤러리 전체 자동 로딩", "사진 접근 권한으로 전체 사진을 100장 제한 없이 불러와요.")
-                PermissionBullet("😊", "눈 뜸 · 웃는 표정 판별", "ML Kit 얼굴 감지로 눈 감은 컷은 감점, 활짝 웃은 컷은 가산점을 줘요.")
-                PermissionBullet("🔒", "100% 오프라인", "네트워크 권한이 없는 앱이라 사진이 기기 밖으로 나갈 수 없어요.")
-                PermissionBullet("🗑️", "안전한 삭제", "남길 사진은 직접 바꿀 수 있고, 삭제는 안드로이드 시스템 확인창을 한 번 더 거쳐요.")
+                Text("📸", fontSize = 36.sp)
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(
+                "베스트 사진 정리기",
+                fontSize = 24.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "아기·가족·여행 사진 중 가장 잘 나온 베스트 컷만 남기고\n나머지는 실제로 정리해요.",
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                lineHeight = 20.sp
+            )
+            Spacer(Modifier.height(16.dp))
+
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    PermissionBullet("🖼️", "갤러리 전체 자동 로딩", "사진 접근 권한으로 전체 사진을 100장 제한 없이 불러와요.")
+                    PermissionBullet("😊", "눈 뜸 · 웃는 표정 판별", "ML Kit 얼굴 감지로 눈 감은 컷은 감점, 활짝 웃은 컷은 가산점을 줘요.")
+                    PermissionBullet("🔒", "100% 오프라인", "네트워크 권한이 없는 앱이라 사진이 기기 밖으로 나갈 수 없어요.")
+                    PermissionBullet("🗑️", "안전한 삭제", "남길 사진은 직접 바꿀 수 있고, 삭제는 안드로이드 시스템 확인창을 한 번 더 거쳐요.")
+                }
             }
         }
 
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(12.dp))
         if (deniedOnce) {
             Text(
                 "권한이 거부됐어요. 다시 요청하거나 설정에서 직접 허용해 주세요.",
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.error,
-                textAlign = TextAlign.Center
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
         }
         Button(
             onClick = onRequestPermission,
@@ -263,24 +271,25 @@ private fun PermissionScreen(
             Text("사진 접근 권한 허용", fontWeight = FontWeight.Bold, fontSize = 16.sp)
         }
         if (deniedOnce) {
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
             OutlinedButton(
                 onClick = onOpenSettings,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(50.dp),
+                    .height(48.dp),
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Text("설정에서 권한 허용하기", fontWeight = FontWeight.Medium)
             }
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
         Text(
             "사진 접근 권한은 갤러리 읽기 전용으로만 쓰이며, 사진 위치 정보(ACCESS_MEDIA_LOCATION)는 요청하지 않아요.",
             fontSize = 11.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
-            lineHeight = 15.sp
+            lineHeight = 15.sp,
+            modifier = Modifier.fillMaxWidth()
         )
     }
 }
