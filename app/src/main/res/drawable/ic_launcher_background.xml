@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 딥 네이비 → 로열 슬레이트 대각 그라데이션 -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="0"
+                android:startY="0"
+                android:endX="108"
+                android:endY="108">
+                <item android:color="#FF1A2238" android:offset="0" />
+                <item android:color="#FF283558" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 우측 상단 따뜻한 앰버 글로우 -->
+    <path android:pathData="M54,54m-54,0a54,54 0 1,1 108,0a54,54 0 1,1 -108,0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="84"
+                android:centerY="18"
+                android:gradientRadius="66">
+                <item android:color="#59FFB45C" android:offset="0" />
+                <item android:color="#00FFB45C" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 좌측 하단 코랄 글로우 -->
+    <path android:pathData="M54,54m-54,0a54,54 0 1,1 108,0a54,54 0 1,1 -108,0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="14"
+                android:centerY="98"
+                android:gradientRadius="62">
+                <item android:color="#4DFF7A59" android:offset="0" />
+                <item android:color="#00FF7A59" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

@@ -1,0 +1,111 @@
+package com.bestphoto.cleaner.data
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.nio.charset.StandardCharsets
+
+/**
+ * 앱을 나갔다 와도 이어서 쓸 수 있게 저장하는 마지막 화면 상태.
+ * - 탭 · 촬영 모드 · 민감도 · 앨범 · 날짜 범위
+ * - 사용자가 직접 바꾼 남길 사진(keptIds) · 타임라인에서 정리 대상으로 체크한 사진
+ * - 분석 진행/완료 여부 (앱을 나가도 분석을 이어서 재개하기 위함)
+ */
+data class PersistedSession(
+    val tab: String = "BEST",
+    val mode: String = "person",
+    val sensitivity: String = "normal",
+    val albumId: String? = null,
+    val periodDays: Int = 0,
+    val keptIds: List<Long> = emptyList(),
+    val keptCustomized: Boolean = false,
+    val timelineSelectedIds: List<Long> = emptyList(),
+    val analysisInProgress: Boolean = false,
+    val analysisDone: Boolean = false
+)
+
+/** 세션 상태를 앱 내부 저장소(context.filesDir/photo_session.json)에만 저장한다. */
+class SessionStore(context: Context) {
+    private val file = File(context.applicationContext.filesDir, FILE_NAME)
+    private val lock = Any()
+
+    fun load(): PersistedSession? {
+        synchronized(lock) {
+            if (!file.exists()) return null
+            return runCatching { parse(file.readText(StandardCharsets.UTF_8)) }.getOrNull()
+        }
+    }
+
+    fun save(session: PersistedSession) {
+        synchronized(lock) {
+            runCatching {
+                val tmp = File(file.parentFile, "$FILE_NAME.tmp")
+                tmp.writeText(encode(session), StandardCharsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    file.delete()
+                    if (!tmp.renameTo(file)) {
+                        tmp.copyTo(file, overwrite = true)
+                        tmp.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val FILE_NAME = "photo_session.json"
+        private const val FORMAT_VERSION = 1
+
+        private fun longArray(ids: Collection<Long>): JSONArray {
+            val arr = JSONArray()
+            for (id in ids) arr.put(id)
+            return arr
+        }
+
+        private fun parseLongs(arr: JSONArray?): List<Long> {
+            if (arr == null) return emptyList()
+            val out = ArrayList<Long>(arr.length())
+            for (i in 0 until arr.length()) out.add(arr.optLong(i))
+            return out
+        }
+
+        fun encode(s: PersistedSession): String {
+            val o = JSONObject()
+            o.put("v", FORMAT_VERSION)
+            o.put("tab", s.tab)
+            o.put("mode", s.mode)
+            o.put("sensitivity", s.sensitivity)
+            if (s.albumId != null) o.put("albumId", s.albumId) else o.put("albumId", JSONObject.NULL)
+            o.put("periodDays", s.periodDays)
+            o.put("keptIds", longArray(s.keptIds))
+            o.put("keptCustomized", s.keptCustomized)
+            o.put("timelineSelectedIds", longArray(s.timelineSelectedIds))
+            o.put("analysisInProgress", s.analysisInProgress)
+            o.put("analysisDone", s.analysisDone)
+            return o.toString()
+        }
+
+        fun parse(text: String): PersistedSession? = try {
+            val o = JSONObject(text)
+            if (o.optInt("v", 0) != FORMAT_VERSION) {
+                null
+            } else {
+                PersistedSession(
+                    tab = o.optString("tab", "BEST"),
+                    mode = o.optString("mode", "person"),
+                    sensitivity = o.optString("sensitivity", "normal"),
+                    albumId = if (o.has("albumId") && !o.isNull("albumId")) o.optString("albumId").takeIf { it.isNotEmpty() } else null,
+                    periodDays = o.optInt("periodDays", 0),
+                    keptIds = parseLongs(o.optJSONArray("keptIds")),
+                    keptCustomized = o.optBoolean("keptCustomized", false),
+                    timelineSelectedIds = parseLongs(o.optJSONArray("timelineSelectedIds")),
+                    analysisInProgress = o.optBoolean("analysisInProgress", false),
+                    analysisDone = o.optBoolean("analysisDone", false)
+                )
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+}

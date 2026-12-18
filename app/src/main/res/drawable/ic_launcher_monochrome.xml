@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 테마 아이콘(Android 13+)용 단색 레이어: 카드 프레임 + 산 + 해 + 스파클 + 체크 배지 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M41,30h28a6,6 0 0,1 6,6v32a6,6 0 0,1 -6,6h-28a6,6 0 0,1 -6,-6v-32a6,6 0 0,1 6,-6zM42.5,33.5h25a4,4 0 0,1 4,4v29a4,4 0 0,1 -4,4h-25a4,4 0 0,1 -4,-4v-29a4,4 0 0,1 4,-4z" />
+
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M62,43.5m-4.6,0a4.6,4.6 0 1,1 9.2,0a4.6,4.6 0 1,1 -9.2,0" />
+
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M38.5,64L45,58L51,63L59,56L71.5,65.5V70.5H38.5Z" />
+
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M74.5,27.3Q75.1,31.9 79.7,32.5Q75.1,33.1 74.5,37.7Q73.9,33.1 69.3,32.5Q73.9,31.9 74.5,27.3Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M81,38.7Q81.3,41.2 83.8,41.5Q81.3,41.8 81,44.3Q80.7,41.8 78.2,41.5Q80.7,41.2 81,38.7Z" />
+
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M73,71.5m-8,0a8,8 0 1,1 16,0a8,8 0 1,1 -16,0M73,71.5m-5.6,0a5.6,5.6 0 1,1 11.2,0a5.6,5.6 0 1,1 -11.2,0z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M69.7,71.6l2.3,2.3l4.1,-4.7" />
+</vector>

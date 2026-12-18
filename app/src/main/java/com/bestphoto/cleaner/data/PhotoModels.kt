@@ -9,6 +9,8 @@ data class GalleryPhoto(
     val displayName: String,
     /** 촬영 시각(밀리초). DATE_TAKEN이 없으면 DATE_MODIFIED(초 → 밀리초)로 대체 */
     val dateTakenMs: Long,
+    /** MediaStore DATE_MODIFIED(밀리초). 분석 캐시 유효성(id + dateModifiedMs) 판정에 사용 */
+    val dateModifiedMs: Long,
     val bucketId: String,
     val bucketName: String,
     val width: Int,
