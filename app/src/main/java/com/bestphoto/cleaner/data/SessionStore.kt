@@ -13,6 +13,8 @@ import java.nio.charset.StandardCharsets
  * - 분석 진행/완료 여부 (앱을 나가도 분석을 이어서 재개하기 위함)
  */
 data class PersistedSession(
+    /** 저장 형식 버전 (v1 = v1.4.1 이전, v2 = v1.5.0 이후 — 기본 묶음 기준이 📍 시간·장소별로 변경) */
+    val version: Int = 2,
     val tab: String = "MEMORY",
     val mode: String = "person",
     val sensitivity: String = "normal",
@@ -27,8 +29,8 @@ data class PersistedSession(
     val favoriteIds: List<Long> = emptyList(),
     /** 🔓 '비슷한 사진 아님(그룹 풀기)'으로 낱장 처리한 사진 id */
     val ungroupedIds: List<Long> = emptyList(),
-    /** 추억 추천 묶음 기준: date / folder */
-    val groupBasis: String = "date",
+    /** 추억 추천 묶음 기준: place_time / date / folder */
+    val groupBasis: String = "place_time",
     /** 사진 보기 크기: feed / two / three */
     val viewSize: String = "two",
     /** 연도 필터: 0 = 전체, 예: 2026 */
@@ -69,7 +71,8 @@ class SessionStore(context: Context) {
 
     companion object {
         const val FILE_NAME = "photo_session.json"
-        private const val FORMAT_VERSION = 1
+        private const val FORMAT_VERSION = 2
+        private const val OLDEST_SUPPORTED = 1
 
         private fun longArray(ids: Collection<Long>): JSONArray {
             val arr = JSONArray()
@@ -86,7 +89,7 @@ class SessionStore(context: Context) {
 
         fun encode(s: PersistedSession): String {
             val o = JSONObject()
-            o.put("v", FORMAT_VERSION)
+            o.put("v", s.version)
             o.put("tab", s.tab)
             o.put("mode", s.mode)
             o.put("sensitivity", s.sensitivity)
@@ -109,10 +112,12 @@ class SessionStore(context: Context) {
 
         fun parse(text: String): PersistedSession? = try {
             val o = JSONObject(text)
-            if (o.optInt("v", 0) != FORMAT_VERSION) {
+            val v = o.optInt("v", 0)
+            if (v < OLDEST_SUPPORTED || v > FORMAT_VERSION) {
                 null
             } else {
                 PersistedSession(
+                    version = v,
                     tab = o.optString("tab", "MEMORY"),
                     mode = o.optString("mode", "person"),
                     sensitivity = o.optString("sensitivity", "normal"),
@@ -125,7 +130,7 @@ class SessionStore(context: Context) {
                     analysisDone = o.optBoolean("analysisDone", false),
                     favoriteIds = parseLongs(o.optJSONArray("favoriteIds")),
                     ungroupedIds = parseLongs(o.optJSONArray("ungroupedIds")),
-                    groupBasis = o.optString("groupBasis", "date"),
+                    groupBasis = o.optString("groupBasis", "place_time"),
                     viewSize = o.optString("viewSize", "two"),
                     yearFilter = o.optInt("yearFilter", 0),
                     excludedBuckets = runCatching {

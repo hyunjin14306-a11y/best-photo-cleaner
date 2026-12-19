@@ -13,6 +13,10 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
+    <!-- v1.5.0: 사진 EXIF의 GPS 좌표를 '기기 안에서만' 읽어 장소별 묶음에 사용 (읽기 전용 · 외부 전송 없음 ·
+         권한 거부 시에도 날짜·시간별로 정상 동작). 위도·경도는 앱 내부 캐시에만 저장된다. -->
+    <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
+
     <!-- 완전 오프라인 앱: 라이브러리가 합쳐 넣더라도 네트워크 권한이 최종 APK에 남지 않도록 제거 -->
     <uses-permission
         android:name="android.permission.INTERNET"

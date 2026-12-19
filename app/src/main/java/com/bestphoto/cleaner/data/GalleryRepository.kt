@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.MediaStore
 
 /**
@@ -85,5 +86,94 @@ class GalleryRepository(private val context: Context) {
             return emptyList()
         }
         return result
+    }
+
+    /**
+     * ♻️ OS 휴지통에 들어 있는 사진 목록 (v1.5.0 · Android 11/API 30+ 전용)
+     *
+     * - QUERY_ARG_MATCH_TRASHED = MATCH_ONLY 로 휴지통 항목만 조회하고,
+     *   기기 호환을 위해 MATCH_INCLUDE 후 IS_TRASHED == 1 로 거르는 폴백도 둔다.
+     * - OS 정책상 이 앱이 삭제한(휴지통으로 보낸) 사진만 보일 수 있으며, 다른 앱(삼성 갤러리 등)에서
+     *   삭제한 사진은 목록에 보이지 않을 수 있다(화면 하단 안내 참조).
+     * - 위치·네트워크 등 어떤 데이터도 밖으로 보내지 않는다.
+     */
+    @Suppress("InlinedApi")
+    fun loadTrashedImages(): List<TrashedPhoto> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
+        val resolver = context.contentResolver
+        val collection: Uri = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DISPLAY_NAME,
+            MediaStore.Images.Media.DATE_TAKEN,
+            MediaStore.Images.Media.DATE_MODIFIED,
+            MediaStore.Images.Media.SIZE,
+            MediaStore.Images.Media.IS_TRASHED,
+            MediaStore.Images.Media.DATE_EXPIRES
+        )
+        val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
+
+        fun queryTrashed(matchOnly: Boolean): List<TrashedPhoto>? {
+            val args = Bundle().apply {
+                putInt(
+                    MediaStore.QUERY_ARG_MATCH_TRASHED,
+                    if (matchOnly) MediaStore.MATCH_ONLY else MediaStore.MATCH_INCLUDE
+                )
+            }
+            val out = ArrayList<TrashedPhoto>()
+            resolver.query(collection, projection, args, null)?.use { cursor ->
+                val idxId = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+                val idxName = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                val idxTaken = cursor.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
+                val idxModified = cursor.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
+                val idxSize = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
+                val idxTrashed = cursor.getColumnIndex(MediaStore.Images.Media.IS_TRASHED)
+                val idxExpires = cursor.getColumnIndex(MediaStore.Images.Media.DATE_EXPIRES)
+                while (cursor.moveToNext()) {
+                    if (idxId < 0) continue
+                    val id = cursor.getLong(idxId)
+                    if (id <= 0L) continue
+                    val trashedFlag = if (idxTrashed >= 0 && !cursor.isNull(idxTrashed)) cursor.getInt(idxTrashed) else -1
+                    if (!TrashRestoreRules.rowMatchesTrash(trashedFlag, matchOnlySupported = matchOnly)) continue
+                    val taken = if (idxTaken >= 0 && !cursor.isNull(idxTaken)) cursor.getLong(idxTaken) else 0L
+                    val modifiedSec = if (idxModified >= 0 && !cursor.isNull(idxModified)) cursor.getLong(idxModified) else 0L
+                    val modifiedMs = modifiedSec * 1000L
+                    val dateMs = if (taken > 0L) taken else modifiedMs
+                    val expiresRaw = if (idxExpires >= 0 && !cursor.isNull(idxExpires)) cursor.getLong(idxExpires) else 0L
+                    // DATE_EXPIRES 는 기기에 따라 초/밀리초 단위가 달라 12자리 미만이면 초로 간주한다
+                    val expiresMs = when {
+                        expiresRaw <= 0L -> 0L
+                        expiresRaw < 10_000_000_000L -> expiresRaw * 1000L
+                        else -> expiresRaw
+                    }
+                    val name = if (idxName >= 0 && !cursor.isNull(idxName)) cursor.getString(idxName) ?: "" else ""
+                    out.add(
+                        TrashedPhoto(
+                            id = id,
+                            uri = ContentUris.withAppendedId(collection, id),
+                            displayName = name.ifBlank { "사진_$id.jpg" },
+                            dateTakenMs = dateMs,
+                            sizeBytes = if (idxSize >= 0 && !cursor.isNull(idxSize)) cursor.getLong(idxSize) else 0L,
+                            expiresAtMs = expiresMs
+                        )
+                    )
+                }
+            }
+            return out
+        }
+
+        return try {
+            val only = try {
+                queryTrashed(matchOnly = true)
+            } catch (_: Throwable) {
+                null
+            }
+            val list = if (only != null) only else queryTrashed(matchOnly = false) ?: return emptyList()
+            list.sortedWith(compareByDescending<TrashedPhoto> { it.dateTakenMs }.thenByDescending { it.id })
+        } catch (_: SecurityException) {
+            emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 }

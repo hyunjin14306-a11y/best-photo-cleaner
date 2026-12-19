@@ -2,6 +2,7 @@ package com.bestphoto.cleaner.analysis
 
 import android.net.Uri
 import com.bestphoto.cleaner.data.CachedFeature
+import com.bestphoto.cleaner.data.DeleteReviewRules
 import com.bestphoto.cleaner.data.FeatureCacheStore
 import com.bestphoto.cleaner.data.GalleryPhoto
 import com.bestphoto.cleaner.data.Growth
@@ -20,8 +21,10 @@ import com.bestphoto.cleaner.data.SwipeOrigin
 import com.bestphoto.cleaner.data.SwipeUndoRules
 import com.bestphoto.cleaner.data.Timeline
 import com.bestphoto.cleaner.data.TimelineUnit
+import com.bestphoto.cleaner.data.TrashRestoreRules
 import com.bestphoto.cleaner.data.ViewSize
 import com.bestphoto.cleaner.data.YearAlbumExporter
+import kotlin.math.roundToInt
 
 /**
  * 🧪 앱 안에서 바로 돌려 보는 자가 점검.
@@ -219,15 +222,15 @@ object SelfCheck {
             )
         }
 
-        // 9-1) 구버전(v1.1.0) 세션에 새 필드가 없어도 기본값으로 안전하게 읽힌다
+        // 9-1) 구버전(v1.1.0, v=1) 세션에 새 필드가 없어도 기본값으로 안전하게 읽힌다
         run {
             val old = """{"v":1,"tab":"BEST","mode":"person","sensitivity":"normal","albumId":null,"periodDays":0,"keptIds":[1],"keptCustomized":true,"timelineSelectedIds":[2],"analysisInProgress":false,"analysisDone":true}"""
             val back = SessionStore.parse(old)
-            val ok = back != null && back.tab == "BEST" && back.keptIds == listOf(1L) &&
+            val ok = back != null && back.version == 1 && back.tab == "BEST" && back.keptIds == listOf(1L) &&
                 back.favoriteIds.isEmpty() && back.ungroupedIds.isEmpty() &&
-                back.groupBasis == "date" && back.viewSize == "two" && back.yearFilter == 0 &&
+                back.groupBasis == "place_time" && back.viewSize == "two" && back.yearFilter == 0 &&
                 back.excludedBuckets.isEmpty() && back.timelineUnit == "day"
-            results.add(Result("v1.1.0 세션 하위 호환", ok, "옛 세션 → 즐겨찾기/그룹풀기/제외폴더 빈 값 · 날짜별 · 2열 · 연도 전체 · 타임라인 일별 기본값"))
+            results.add(Result("v1.1.0 세션 하위 호환", ok, "옛 세션(v=1) → 즐겨찾기/그룹풀기/제외폴더 빈 값 · 새 기본 묶음기준 📍 시간·장소별 · 2열 · 연도 전체 · 타임라인 일별 기본값"))
         }
 
         // 10) 날짜별 타임라인: 날짜 그룹·제목(yyyy년 M월 d일 (E))·월별 점프 인덱스
@@ -865,6 +868,157 @@ object SelfCheck {
                     "🎯 추천 감점: 흔들림·눈 감음·얼굴 잘림(v1.4.1)",
                     ok,
                     "또렷=${fmt(s0)} · 흔들림=${fmt(sBlur)} · 눈감음=${fmt(sClosed)} · 얼굴 잘림=${fmt(sClip)}"
+                )
+            )
+        }
+
+        // 34) 📍 v1.5.0 Haversine 거리 & 800m/2시간 세션 분리 (+ 세션 내부에서만 묶기)
+        run {
+            val zone = java.time.ZoneId.of("Asia/Seoul")
+            fun ms(h: Int, m: Int) = java.time.LocalDateTime.of(2026, 12, 18, h, m).atZone(zone).toInstant().toEpochMilli()
+            val cityHall = 37.5665 to 126.9780
+            val gangnam = 37.4979 to 127.0276
+            val dCityGangnam = PlaceLabeler.haversineMeters(cityHall.first, cityHall.second, gangnam.first, gangnam.second)
+            // 같은 날 · 같은 장소 · 90분 뒤 → 같은 세션
+            val same = PhotoSessions.isSameSession(ms(10, 0), 35.948, 126.958, ms(11, 30), 35.9485, 126.9585, zone)
+            // 같은 날 · 같은 장소 · 150분 뒤 → 다른 세션 (2시간 초과)
+            val tooLate = PhotoSessions.isSameSession(ms(10, 0), 35.948, 126.958, ms(12, 30), 35.948, 126.958, zone)
+            // 같은 날 · 5분 뒤 · 약 1.1km 떨어짐 → 다른 세션 (800m 초과)
+            val farPlace = PhotoSessions.isSameSession(ms(10, 0), 35.948, 126.958, ms(10, 5), 35.958, 126.958, zone)
+            // 같은 날 · 5분 뒤 · 약 556m → 같은 세션
+            val nearPlace = PhotoSessions.isSameSession(ms(10, 0), 35.948, 126.958, ms(10, 5), 35.953, 126.958, zone)
+            // GPS 없음: 20분 뒤 같은 세션 · 40분 뒤 다른 세션 · 한쪽만 GPS여도 30분 규칙
+            val noGps20 = PhotoSessions.isSameSession(ms(10, 0), null, null, ms(10, 20), null, null, zone)
+            val noGps40 = PhotoSessions.isSameSession(ms(10, 0), null, null, ms(10, 40), null, null, zone)
+            val oneGps20 = PhotoSessions.isSameSession(ms(10, 0), 35.948, 126.958, ms(10, 20), null, null, zone)
+            val oneGps40 = PhotoSessions.isSameSession(ms(10, 0), 35.948, 126.958, ms(10, 40), null, null, zone)
+            // 날짜가 다르면 같은 장소·같은 시각이라도 분리
+            val nextDay = PhotoSessions.isSameSession(ms(23, 30), 35.948, 126.958, ms(23, 30) + 86_400_000L, 35.948, 126.958, zone)
+            data class SP(val name: String, val t: Long, val lat: Double?, val lon: Double?)
+            val photos = listOf(
+                SP("A1", ms(10, 0), 35.948, 126.958),
+                SP("A2", ms(10, 0) + 20_000L, 35.9481, 126.9581),
+                SP("B1", ms(10, 30), 35.958, 126.958),      // 1.1km 떨어짐 → 새 세션
+                SP("C1", ms(12, 0), 33.4996, 126.5312),      // 제주 → 새 세션
+                SP("D1", ms(13, 0), null, null)               // GPS 없음 · 직전과 60분 차 → 새 세션
+            )
+            val sessions = PhotoSessions.group(photos, { it.t }, { it.lat }, { it.lon }, zone)
+            val names = sessions.map { s -> s.items.map { it.name } }
+            val places = sessions.map { it.placeLabel }
+            val clusteredPerSession = sessions.map { s ->
+                // 각 세션 내부에서만 유사 사진을 묶는다 (서로 다른 세션은 PhotoGrouping 대상에 들어가지 않음)
+                val items = s.items.mapIndexed { idx, p ->
+                    ClusteredPhoto(p.name, p.t, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL, hasFace = true), 4000, 3000)
+                }
+                PhotoGrouping.cluster(items, Sensitivity.NORMAL).map { c -> c.map { it.item } }
+            }.flatten().map { it.sorted() }.sortedBy { it.first() }
+            // A1·A2(0x0F0F...0F) 같은 dHash -> 1세션 안 2장 묶음, 다른 세션의 같은 해시(B1·C1)는 절대 합쳐지지 않는다
+            val ok = dCityGangnam in 8_000.0..9_200.0 && same && !tooLate && !farPlace && nearPlace &&
+                noGps20 && !noGps40 && oneGps20 && !oneGps40 && !nextDay &&
+                names == listOf(listOf("A1", "A2"), listOf("B1"), listOf("C1"), listOf("D1")) &&
+                places == listOf("전북 익산시 부근", "전북 익산시 부근", "제주 제주시 부근", PlaceLabeler.NO_GPS_LABEL) &&
+                clusteredPerSession == listOf(listOf("A1", "A2"), listOf("B1"), listOf("C1"), listOf("D1"))
+            results.add(
+                Result(
+                    "📍 Haversine 거리·800m/2시간 세션 분리(v1.5.0)",
+                    ok,
+                    "시청↔강남 ${dCityGangnam.roundToInt()}m · 90분=$same/150분=$tooLate · 556m=$nearPlace/1.1km=$farPlace · GPS없음 20분=$noGps20/40분=$noGps40 · 한쪽GPS 20분=$oneGps20/40분=$oneGps40 · 다음날=${!nextDay} · 세션 $names · 장소 $places"
+                )
+            )
+        }
+
+        // 35) 📍 v1.5.0 오프라인 장소 라벨 (GPS 없음·범위 밖·해외 안전 처리)
+        run {
+            val iksan = PlaceLabeler.labelFor(35.948, 126.958)
+            val jeju = PlaceLabeler.labelFor(33.4996, 126.5312)
+            val gangnam = PlaceLabeler.labelFor(37.4979, 127.0276)
+            val daegu = PlaceLabeler.labelFor(35.869, 128.606)
+            val none = PlaceLabeler.labelFor(null, null)
+            val nan = PlaceLabeler.labelFor(Double.NaN, 126.958)
+            val zero = PlaceLabeler.labelFor(0.0, 0.0)
+            val tokyo = PlaceLabeler.labelFor(35.6812, 139.7671)
+            val rounded = PlaceLabeler.sanitize(35.948123456, 126.958123456)
+            val ok = iksan == "전북 익산시 부근" && jeju == "제주 제주시 부근" && gangnam == "서울 강남구 부근" &&
+                daegu == "대구 중구 부근" && none == PlaceLabeler.NO_GPS_LABEL && nan == PlaceLabeler.NO_GPS_LABEL &&
+                zero == PlaceLabeler.NO_GPS_LABEL && tokyo == PlaceLabeler.OUT_OF_RANGE_LABEL &&
+                rounded == (35.94812 to 126.95812) && PlaceLabeler.PLACES.size >= 200
+            results.add(
+                Result(
+                    "📍 오프라인 장소 라벨(${PlaceLabeler.PLACES.size}개 지역표·v1.5.0)",
+                    ok,
+                    "익산=$iksan · 제주=$jeju · 강남=$gangnam · 대구=$daegu · GPS없음=$none · NaN=$nan · (0,0)=$zero · 도쿄=$tokyo"
+                )
+            )
+        }
+
+        // 36) ♻️ v1.5.0 휴지통 복원 규칙 — createTrashRequest(..., setTrash = false)
+        run {
+            val restoreFlag = TrashRestoreRules.RESTORE_SET_TRASH
+            val flagRestore = TrashRestoreRules.setTrashFlag(isRestore = true)
+            val flagDelete = TrashRestoreRules.setTrashFlag(isRestore = false)
+            val apiOk = TrashRestoreRules.canListTrash(30) && TrashRestoreRules.canListTrash(35) && !TrashRestoreRules.canListTrash(29)
+            val targets = TrashRestoreRules.restoreTargets(listOf(1L, 2L, 99L, 1L), listOf(1L, 2L, 3L))
+            val rowsOk = TrashRestoreRules.rowMatchesTrash(1, false) && !TrashRestoreRules.rowMatchesTrash(0, false) &&
+                !TrashRestoreRules.rowMatchesTrash(0, true) && TrashRestoreRules.rowMatchesTrash(-1, true) &&
+                !TrashRestoreRules.rowMatchesTrash(-1, false)
+            val now = 1_797_000_000_000L
+            val daysOk = TrashRestoreRules.daysLeft(now + 2 * 86_400_000L, now) == 2 &&
+                TrashRestoreRules.daysLeft(now + 1L, now) == 1 && TrashRestoreRules.daysLeft(now - 1L, now) == 0 &&
+                TrashRestoreRules.daysLeft(0L, now) == 0
+            val ok = restoreFlag == false && flagRestore == false && flagDelete == true && apiOk &&
+                targets == listOf(1L, 2L) && rowsOk && daysOk
+            results.add(
+                Result(
+                    "♻️ 휴지통 복원 규칙(createTrashRequest setTrash=false · v1.5.0)",
+                    ok,
+                    "복원 setTrash=$restoreFlag(이동=$flagDelete) · API30+=$apiOk · 대상 필터=$targets · IS_TRASHED 행 판정=$rowsOk · 남은 일수=$daysOk"
+                )
+            )
+        }
+
+        // 37) 🧐 v1.5.0 삭제 전 최종 검토 — 탭해 제외한 사진·즐겨찾기는 삭제 대상에서 빠진다
+        run {
+            val cand = listOf(11L, 12L, 13L, 14L)
+            val remaining = DeleteReviewRules.remaining(cand, excludedIds = setOf(12L), favoriteIds = setOf(14L))
+            val allOut = DeleteReviewRules.remaining(cand, setOf(11L, 12L, 13L, 14L), emptySet())
+            val labelOk = DeleteReviewRules.confirmLabel(2) == "선택한 2장 휴지통으로 보내기" &&
+                DeleteReviewRules.confirmLabel(0) == "남길 사진만 있어요"
+            val ok = remaining == listOf(11L, 13L) && allOut.isEmpty() &&
+                DeleteReviewRules.canConfirm(2) && !DeleteReviewRules.canConfirm(0) && labelOk
+            results.add(
+                Result(
+                    "🧐 삭제 전 최종 검토 제외 규칙(v1.5.0)",
+                    ok,
+                    "후보 $cand · 제외 {12} · 즐겨찾기 {14} → 남은 $remaining · 전부 제외=$allOut · 버튼=$labelOk"
+                )
+            )
+        }
+
+        // 38) 📍 v1.5.0 캐시 lat/lon 왕복·v1.4.1 캐시 하위 호환·무효 좌표 제거
+        run {
+            val f = baseFeatures(dHash = 0x1234L, colorGrid = sceneGrid(90f, 100f, 80f, 5f)).copy(lat = 35.94812, lon = 126.95831)
+            val line = FeatureCacheStore.encode(CachedFeature(5L, 1797000000000L, f))
+            val back = FeatureCacheStore.decode(line)
+            val roundOk = back != null && back.features.lat == 35.94812 && back.features.lon == 126.95831
+            // v1.4.1 캐시(lat/lon 필드 없음) → null 로 안전 로드 (재분석 없이 시간 기반 묶음 동작)
+            val oldLine = line.replace(Regex(",\"lat\":[-0-9.eE]+"), "").replace(Regex(",\"lon\":[-0-9.eE]+"), "")
+            val old = FeatureCacheStore.decode(oldLine)
+            val oldOk = old != null && old.features.lat == null && old.features.lon == null &&
+                old.features.faceClipped == f.faceClipped
+            // NaN·(0,0) 좌표는 저장하지 않는다 (encode 생략 → decode null)
+            val nanOut = FeatureCacheStore.encode(CachedFeature(6L, 1797000000000L, f.copy(lat = Double.NaN, lon = 126.958)))
+            val zeroOut = FeatureCacheStore.encode(CachedFeature(7L, 1797000000000L, f.copy(lat = 0.0, lon = 0.0)))
+            val nanBack = FeatureCacheStore.decode(nanOut)
+            val zeroBack = FeatureCacheStore.decode(zeroOut)
+            val invalidOk = nanBack != null && nanBack.features.lat == null &&
+                zeroBack != null && zeroBack.features.lat == null && zeroBack.features.lon == null &&
+                !nanOut.contains("\"lat\"") && !zeroOut.contains("\"lat\"")
+            val ok = roundOk && oldOk && invalidOk
+            results.add(
+                Result(
+                    "📍 캐시 GPS 좌표 왕복·v1.4.1 하위 호환(v1.5.0)",
+                    ok,
+                    "왕복 lat/lon 일치=$roundOk · lat/lon 없는 옛 캐시→null=$oldOk · NaN/(0,0) 제거=$invalidOk · 좌표 포함 줄 ${line.length}바이트"
                 )
             )
         }

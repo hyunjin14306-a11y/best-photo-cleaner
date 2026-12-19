@@ -1,13 +1,18 @@
 package com.bestphoto.cleaner.analysis
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Rect
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
+import android.provider.MediaStore
 import android.util.Size
+import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
@@ -53,7 +58,7 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
     /** [uri] 사진 한 장을 분석한다. 읽을 수 없으면 null. */
     suspend fun analyze(uri: Uri): PhotoFeatures? = withContext(Dispatchers.IO) {
         val bitmap = decodeScaled(uri, FACE_MAX_SIDE) ?: return@withContext null
-        try {
+        val base: PhotoFeatures? = try {
             val faces: List<Face> = try {
                 faceDetector().process(InputImage.fromBitmap(bitmap, 0)).await()
             } catch (t: Throwable) {
@@ -86,6 +91,44 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
             null
         } finally {
             bitmap.recycle()
+        }
+        if (base == null) return@withContext null
+        // v1.5.0 — EXIF GPS 좌표(기기 안에서만 읽어 특징에 보관. 외부 전송·로그 없음)
+        val loc = readLocationBlocking(uri)
+        if (loc != null) base.copy(lat = loc.first, lon = loc.second) else base
+    }
+
+    /** 사진 EXIF의 GPS 위경도만 읽는다 (v1.5.0 · 위치 보강용 · 기기 안에서만). 권한이 없으면 null. */
+    suspend fun readLocation(uri: Uri): Pair<Double, Double>? = withContext(Dispatchers.IO) {
+        readLocationBlocking(uri)
+    }
+
+    @Suppress("InlinedApi")
+    private fun readLocationBlocking(uri: Uri): Pair<Double, Double>? {
+        // Android 10+ 에서는 ACCESS_MEDIA_LOCATION 권한이 있을 때만 원본 EXIF 위치를 읽을 수 있다
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val granted = ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_MEDIA_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!granted) return null
+        }
+        return try {
+            val target = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    MediaStore.setRequireOriginal(uri)
+                } catch (_: Throwable) {
+                    uri
+                }
+            } else {
+                uri
+            }
+            val exif = appContext.contentResolver.openInputStream(target)?.use { stream ->
+                ExifInterface(stream)
+            } ?: return null
+            val out = FloatArray(2)
+            if (!exif.getLatLong(out)) return null
+            PlaceLabeler.sanitize(out[0].toDouble(), out[1].toDouble())
+        } catch (_: Throwable) {
+            null
         }
     }
 

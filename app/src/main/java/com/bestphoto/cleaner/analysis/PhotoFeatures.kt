@@ -48,7 +48,13 @@ data class PhotoFeatures(
     /** 따뜻한 색감 (0..1) — R-B 평균 차이를 0.5 중심으로 정규화. 노을·살구빛·아기 피부톤에 높다 */
     val warmth: Float,
     /** 얼굴이 사진 가장자리에서 잘렸는지 (0..1) — 경계에 닿은 얼굴의 비율. v1.4.1 추천 감점용, 옛 캐시는 0 */
-    val faceClipped: Float = 0f
+    val faceClipped: Float = 0f,
+    /**
+     * 사진 EXIF의 GPS 위도·경도 (v1.5.0 · 기기 안에서만 읽고 저장, 외부 전송 절대 없음).
+     * 위치 권한(ACCESS_MEDIA_LOCATION)이 없거나 GPS 태그가 없는 사진·v1.4.1 이전 캐시는 null.
+     */
+    val lat: Double? = null,
+    val lon: Double? = null
 ) {
     override fun equals(other: Any?): Boolean = this === other
     override fun hashCode(): Int = System.identityHashCode(this)

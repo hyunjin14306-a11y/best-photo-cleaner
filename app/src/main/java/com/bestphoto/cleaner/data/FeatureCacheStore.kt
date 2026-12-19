@@ -3,6 +3,7 @@ package com.bestphoto.cleaner.data
 import android.content.Context
 import com.bestphoto.cleaner.analysis.PhotoFeatures
 import com.bestphoto.cleaner.analysis.PhotoGrouping
+import com.bestphoto.cleaner.analysis.PlaceLabeler
 import org.json.JSONObject
 import java.io.BufferedWriter
 import java.io.File
@@ -89,7 +90,9 @@ class FeatureCacheStore(context: Context) {
                 }
             } catch (_: Throwable) {
                 runCatching { File(file.parentFile, "$FILE_NAME.tmp").delete() }
+                Unit
             }
+            Unit
         }
     }
 
@@ -156,6 +159,12 @@ class FeatureCacheStore(context: Context) {
             o.put("wm", finite(f.warmth))
             // v1.4.1 — 얼굴 가장자리 잘림 (옛 캐시에는 없음 → decode에서 0)
             o.put("fclip", finite(f.faceClipped))
+            // v1.5.0 — EXIF GPS 좌표 (기기 내부 캐시에만 저장·외부 전송 없음. 좌표가 없으면 생략)
+            val loc = PlaceLabeler.sanitize(f.lat, f.lon)
+            if (loc != null) {
+                o.put("lat", loc.first)
+                o.put("lon", loc.second)
+            }
             return o.toString()
         }
 
@@ -175,6 +184,10 @@ class FeatureCacheStore(context: Context) {
                 val faceFacingFront = if (o.has("fr")) o.optDouble("fr", 0.0).toFloat() else if (hasFace) 0.70f else 0f
                 val warmth = if (o.has("wm")) o.optDouble("wm", 0.5).toFloat() else 0.5f
                 val faceClipped = if (o.has("fclip")) o.optDouble("fclip", 0.0).toFloat() else 0f
+                // v1.5.0 — GPS 좌표: v1.4.1 이전 캐시에는 없음(null) · NaN/범위 밖/(0,0)도 null로 안전 처리
+                val rawLat = if (o.has("lat") && !o.isNull("lat")) o.optDouble("lat", Double.NaN) else Double.NaN
+                val rawLon = if (o.has("lon") && !o.isNull("lon")) o.optDouble("lon", Double.NaN) else Double.NaN
+                val loc = PlaceLabeler.sanitize(rawLat, rawLon)
                 val features = PhotoFeatures(
                     dHash = dHash,
                     colorGrid = grid,
@@ -199,7 +212,9 @@ class FeatureCacheStore(context: Context) {
                     faceAreaRatio = faceAreaRatio,
                     faceFacingFront = faceFacingFront,
                     warmth = warmth,
-                    faceClipped = faceClipped
+                    faceClipped = faceClipped,
+                    lat = loc?.first,
+                    lon = loc?.second
                 )
                 CachedFeature(id, mod, features)
             } catch (_: Throwable) {

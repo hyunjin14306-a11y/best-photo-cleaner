@@ -3,6 +3,7 @@ package com.bestphoto.cleaner.ui
 import android.Manifest
 import android.app.Application
 import android.app.RecoverableSecurityException
+import android.content.Context
 import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.os.Build
@@ -16,6 +17,7 @@ import com.bestphoto.cleaner.analysis.PhotoAnalyzer
 import com.bestphoto.cleaner.analysis.PhotoFeatures
 import com.bestphoto.cleaner.analysis.PhotoGrouping
 import com.bestphoto.cleaner.analysis.PhotoScoring
+import com.bestphoto.cleaner.analysis.PhotoSessions
 import com.bestphoto.cleaner.analysis.SelfCheck
 import com.bestphoto.cleaner.data.CachedFeature
 import com.bestphoto.cleaner.data.FeatureCacheStore
@@ -37,6 +39,8 @@ import com.bestphoto.cleaner.data.SwipeOrigin
 import com.bestphoto.cleaner.data.SwipeUndoEntry
 import com.bestphoto.cleaner.data.SwipeUndoRules
 import com.bestphoto.cleaner.data.TimelineUnit
+import com.bestphoto.cleaner.data.TrashRestoreRules
+import com.bestphoto.cleaner.data.TrashedPhoto
 import com.bestphoto.cleaner.data.ViewSize
 import com.bestphoto.cleaner.data.YearAlbumExporter
 import kotlinx.coroutines.CancellationException
@@ -74,7 +78,12 @@ data class ScoredPhoto(
 /** 유사 사진 그룹 (사진은 추억 추천 순 → 점수 순으로 정렬, 첫 번째가 '💛 추억 추천 컷') */
 data class PhotoGroupUi(
     val photos: List<ScoredPhoto>,
-    val bestSharp: Float
+    val bestSharp: Float,
+    /** 📍 시간·장소별 세션 정보 (v1.5.0 · TIME_PLACE 묶음에서만 채워진다) */
+    val sessionKey: String? = null,
+    val sessionTitle: String? = null,
+    val sessionTimeLabel: String? = null,
+    val sessionPlaceLabel: String? = null
 ) {
     val isMulti: Boolean get() = photos.size > 1
     /** 그룹에서 가장 추천하는 '💛 추억 추천 컷' */
@@ -111,6 +120,9 @@ sealed interface DeletePlan {
 
     /** Android 9 이하에서 직접 삭제 전 WRITE_EXTERNAL_STORAGE 런타임 권한 요청 */
     data class NeedWritePermission(val count: Int) : DeletePlan
+
+    /** ♻️ OS 휴지통 복원 확인창 (createTrashRequest(..., false)) — v1.5.0 */
+    data class RestoreTrashed(val sender: IntentSender, val ids: List<Long>) : DeletePlan
 
     data object None : DeletePlan
 }
@@ -155,8 +167,8 @@ data class UiState(
     val favoriteIds: Set<Long> = emptySet(),
     /** 🔓 '비슷한 사진 아님(그룹 풀기)'으로 낱장 처리한 사진 id */
     val ungroupedIds: Set<Long> = emptySet(),
-    /** 추억 추천 묶음 기준 (날짜별 / 폴더별) */
-    val groupBasis: GroupBasis = GroupBasis.DATE,
+    /** 추억 추천 묶음 기준 (📍 시간·장소별 기본 / 📅 날짜별 / 📁 폴더별) */
+    val groupBasis: GroupBasis = GroupBasis.TIME_PLACE,
     /** 사진 보기 크기 (1열 피드 / 2열 큰 카드 / 3열 모아보기) */
     val viewSize: ViewSize = ViewSize.TWO,
     /** 지금 필터된 사진 중 기기 내부 캐시(feature cache)에 특징이 있는 장수 */
@@ -178,7 +190,15 @@ data class UiState(
     /** 🕒 타임라인 묶기 단위 (일/월/연) — v1.4.0 */
     val timelineUnit: TimelineUnit = TimelineUnit.DAY,
     /** ↩ 스와이프 정리 모드 실행 취소 스택 — v1.4.0 */
-    val swipeUndo: List<SwipeUndoEntry> = emptyList()
+    val swipeUndo: List<SwipeUndoEntry> = emptyList(),
+    /** ♻️ OS 30일 휴지통에 들어 있는 사진 목록 — v1.5.0 (Android 11+) */
+    val trashPhotos: List<TrashedPhoto> = emptyList(),
+    val trashLoading: Boolean = false,
+    val trashLoaded: Boolean = false,
+    /** 📍 사진 위치 정보(ACCESS_MEDIA_LOCATION) 권한 허용 여부 — 선택 권한, 없어도 날짜·시간으로 동작 */
+    val hasLocationPermission: Boolean = false,
+    /** 📍 기존 캐시에 GPS 보강 중 여부 */
+    val gpsEnriching: Boolean = false
 )
 
 class PhotoCleanerViewModel(application: Application) : AndroidViewModel(application) {
@@ -213,25 +233,35 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     private var analysisDone = false
     private val saveExecutor = Executors.newSingleThreadExecutor()
 
-    private enum class DeleteChannel { NONE, SYSTEM, LEGACY }
-    private enum class DeleteOrigin { MEMORY, TIMELINE }
+    private enum class DeleteChannel { NONE, SYSTEM, LEGACY, RESTORE }
+    enum class DeleteOrigin { MEMORY, TIMELINE }
     private var deleteChannel = DeleteChannel.NONE
     private var deleteOrigin = DeleteOrigin.MEMORY
     private var deleteUsesTrash = false
     private var pendingSystemIds: List<Long> = emptyList()
     private val legacyQueue = ArrayDeque<Long>()
     private val legacyDeleted = ArrayList<Long>()
+    /** ♻️ 복원 확인창을 기다리는 휴지통 사진 id 목록 (v1.5.0) */
+    private var restoreIds: List<Long> = emptyList()
+    /** 📍 GPS 읽기를 이미 시도한 사진 id (실패한 사진을 매번 다시 읽지 않기 위함) */
+    private val gpsTried = HashSet<Long>()
+    private var gpsEnrichJob: Job? = null
 
     init {
         val profile = runCatching { growthStore.load() }.getOrDefault(GrowthProfile())
         val notes = runCatching { notesStore.load() }.getOrDefault(emptyMap())
         val saved = runCatching { sessionStore.load() }.getOrNull()
+        val locGranted = hasLocationPermission(application)
         if (saved != null) {
             keptCustomized = saved.keptCustomized
             pendingRestoreKept = if (saved.keptCustomized) saved.keptIds.toSet() else null
             analysisInProgress = saved.analysisInProgress
             analysisDone = saved.analysisDone
             val favorites = saved.favoriteIds.toSet()
+            // v1.5.0 — v1.4.1 이전 세션(v<2)에 저장된 기본값 'date'는 새 기본값 'place_time'으로 한 번만 이전한다
+            val savedBasis = GroupBasis.fromKey(saved.groupBasis).let { b ->
+                if (saved.version < 2 && b == GroupBasis.DATE) GroupBasis.TIME_PLACE else b
+            }
             _state.value = UiState(
                 mode = ShootMode.fromKey(saved.mode),
                 sensitivity = Sensitivity.fromKey(saved.sensitivity),
@@ -243,14 +273,15 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 timelineSelectedIds = saved.timelineSelectedIds.filterTo(HashSet()) { it !in favorites },
                 favoriteIds = favorites,
                 ungroupedIds = saved.ungroupedIds.toSet(),
-                groupBasis = GroupBasis.fromKey(saved.groupBasis),
+                groupBasis = savedBasis,
                 viewSize = ViewSize.fromKey(saved.viewSize),
                 timelineUnit = TimelineUnit.fromKey(saved.timelineUnit),
                 growth = profile,
-                notes = notes
+                notes = notes,
+                hasLocationPermission = locGranted
             )
         } else {
-            _state.value = UiState(growth = profile, notes = notes)
+            _state.value = UiState(growth = profile, notes = notes, hasLocationPermission = locGranted)
         }
         sessionReady = true
     }
@@ -358,7 +389,12 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
 
     fun syncPermission() {
         val granted = hasMediaPermission(getApplication())
+        val locGranted = hasLocationPermission(getApplication())
         val st = _state.value
+        if (locGranted != st.hasLocationPermission) {
+            _state.update { it.copy(hasLocationPermission = locGranted) }
+            if (locGranted) enrichGpsIfPermitted()
+        }
         if (granted) {
             if (!st.hasPermission) {
                 _state.update { it.copy(hasPermission = true) }
@@ -369,6 +405,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         } else if (st.hasPermission) {
             analysisJob?.cancel()
             regroupJob?.cancel()
+            gpsEnrichJob?.cancel()
             _state.update { it.copy(hasPermission = false) }
         }
     }
@@ -376,6 +413,17 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     fun onPermissionGranted() {
         loadAttempted = false
         syncPermission()
+    }
+
+    /** 📍 선택 위치 권한(ACCESS_MEDIA_LOCATION) 결과 — 거부되어도 앱은 날짜·시간만으로 정상 동작한다 */
+    fun onLocationPermissionResult(granted: Boolean) {
+        _state.update { it.copy(hasLocationPermission = granted && hasLocationPermission(getApplication())) }
+        if (granted) {
+            setMessage("📍 위치 정보 권한을 허용했어요. 사진 속 촬영 위치로 장소별 묶음을 만들어요(기기 안에서만).")
+            enrichGpsIfPermitted()
+        } else {
+            setMessage("📍 위치 권한을 허용하지 않아도 날짜·시간 기준으로 정상 동작해요.")
+        }
     }
 
     fun onPermissionDenied() {
@@ -425,6 +473,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 )
             }
             onGalleryLoaded(filteredNow, cachedNow)
+            // ♻️ 휴지통 장수 표시·복원 목록을 백그라운드로 갱신한다 (Android 11+)
+            loadTrash()
         }
     }
 
@@ -488,6 +538,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         if (_state.value.groupBasis == basis) return
         _state.update { it.copy(groupBasis = basis) }
         persistSession()
+        // 📍 시간·장소별은 세션 안에서만 묶으므로 기준이 바뀌면 다시 묶는다
+        if (_state.value.phase == Phase.RESULT) regroup()
     }
 
     fun setViewSize(size: ViewSize) {
@@ -735,13 +787,21 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val count: Int
     )
 
+    private data class SessionTag(
+        val key: String,
+        val title: String,
+        val timeLabel: String,
+        val placeLabel: String
+    )
+
     private fun computeGroups(
         photos: List<GalleryPhoto>,
         mode: ShootMode,
         sens: Sensitivity,
         features: Map<Long, PhotoFeatures>,
         favorites: Set<Long>,
-        ungrouped: Set<Long>
+        ungrouped: Set<Long>,
+        basis: GroupBasis = GroupBasis.TIME_PLACE
     ): GroupComputation {
         val items = ArrayList<ClusteredPhoto<GalleryPhoto>>(photos.size)
         for (p in photos) {
@@ -749,9 +809,28 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             // v1.4.1 — 가로/세로 방향 게이트용으로 원본 width/height도 넘긴다
             items.add(ClusteredPhoto(p, p.dateTakenMs, f, p.width, p.height))
         }
-        // '비슷한 사진 아님(그룹 풀기)'으로 표시된 사진은 클러스터링에서 빠져 각자 낱장 그룹이 된다
-        val clusters = PhotoGrouping.clusterWithUngrouped(items, sens) { it.id in ungrouped }
-        val scoredGroups = clusters.map { cluster ->
+        // v1.5.0 — 📍 시간·장소별: 먼저 같은 날짜·2시간·800m(또는 GPS 없으면 30분) 세션으로 나누고
+        //           '그 세션 안에서만' 유사 사진을 묶는다. 다른 장소·시간대 사진이 섞이는 현상을 원천 차단.
+        val clusters: List<Pair<List<ClusteredPhoto<GalleryPhoto>>, SessionTag?>> =
+            if (basis == GroupBasis.TIME_PLACE) {
+                val sessions = PhotoSessions.group(
+                    items = items,
+                    timeOf = { it.timeMs },
+                    latOf = { it.features.lat },
+                    lonOf = { it.features.lon }
+                )
+                val out = ArrayList<Pair<List<ClusteredPhoto<GalleryPhoto>>, SessionTag?>>()
+                for (s in sessions) {
+                    val tag = SessionTag(s.key, s.title, s.timeLabel, s.placeLabel)
+                    val cs = PhotoGrouping.clusterWithUngrouped(s.items, sens) { it.id in ungrouped }
+                    for (c in cs) out.add(c to tag)
+                }
+                out
+            } else {
+                // '비슷한 사진 아님(그룹 풀기)'으로 표시된 사진은 클러스터링에서 빠져 각자 낱장 그룹이 된다
+                PhotoGrouping.clusterWithUngrouped(items, sens) { it.id in ungrouped }.map { it to null }
+            }
+        val scoredGroups = clusters.map { (cluster, tag) ->
             val scored = cluster.map { cp ->
                 ScoredPhoto(
                     photo = cp.item,
@@ -767,7 +846,14 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     .thenBy { it.photo.id }
             )
             val bestSharp = scored.maxOf { PhotoScoring.sharp(it.features, mode) }
-            PhotoGroupUi(scored, bestSharp)
+            PhotoGroupUi(
+                scored,
+                bestSharp,
+                sessionKey = tag?.key,
+                sessionTitle = tag?.title,
+                sessionTimeLabel = tag?.timeLabel,
+                sessionPlaceLabel = tag?.placeLabel
+            )
         }
         val multi = scoredGroups.filter { it.photos.size > 1 }
             .sortedByDescending { g -> g.photos.maxOf { it.photo.dateTakenMs } }
@@ -780,12 +866,13 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         return GroupComputation(multi + singles, kept, items.size)
     }
 
-    /** 캐시된 특징으로 즉시 다시 채점·묶기 (모드/민감도 변경, 삭제 후, 캐시 복원, 그룹 풀기) */
+    /** 캐시된 특징으로 즉시 다시 채점·묶기 (모드/민감도/묶음기준 변경, 삭제 후, 캐시 복원, 그룹 풀기) */
     private fun regroup() {
         regroupJob?.cancel()
         val snapshot = _state.value
         val mode = snapshot.mode
         val sens = snapshot.sensitivity
+        val basis = snapshot.groupBasis
         val photos = snapshot.filteredPhotos
         val favorites = snapshot.favoriteIds
         val ungrouped = snapshot.ungroupedIds
@@ -805,12 +892,12 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         regroupJob = viewModelScope.launch {
             val features = withContext(Dispatchers.Default) { collectFeatures(photos) }
             val comp = withContext(Dispatchers.Default) {
-                computeGroups(photos, mode, sens, features, favorites, ungrouped)
+                computeGroups(photos, mode, sens, features, favorites, ungrouped, basis)
             }
             var appliedPending = false
             _state.update { cur ->
                 when {
-                    cur.mode != mode || cur.sensitivity != sens -> cur
+                    cur.mode != mode || cur.sensitivity != sens || cur.groupBasis != basis -> cur
                     comp.count == 0 -> cur.copy(
                         phase = Phase.NEEDS_SCAN,
                         restoredCount = 0,
@@ -846,11 +933,13 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 }
             }
             val now = _state.value
-            if (now.phase == Phase.RESULT && now.mode == mode && now.sensitivity == sens) {
+            if (now.phase == Phase.RESULT && now.mode == mode && now.sensitivity == sens && now.groupBasis == basis) {
                 if (appliedPending) pendingRestoreKept = null
                 analysisDone = true
                 analysisInProgress = false
                 persistSession()
+                // 📍 위치 권한이 있고 GPS가 없는 기존 캐시가 있으면 백그라운드로 EXIF 위치만 보강한다
+                enrichGpsIfPermitted()
             } else if (now.phase == Phase.NEEDS_SCAN) {
                 analysisInProgress = false
                 persistSession()
@@ -1133,6 +1222,27 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         startDeleteTargets(targets, DeleteOrigin.TIMELINE)
     }
 
+    /**
+     * 🧐 v1.5.0 삭제 전 최종 검토 시트에서 확정한 id만 휴지통으로 보낸다.
+     * 검토 시트에서 탭해 제외한 사진(→ 남김)과 ⭐ 즐겨찾기·🚫 제외 폴더 사진은
+     * 무슨 일이 있어도 대상을 빠진다.
+     */
+    fun startDeleteIds(ids: Collection<Long>, origin: DeleteOrigin) {
+        val st = _state.value
+        val byId = st.allPhotos.associateBy { it.id }
+        val remaining = ids.toList().filter {
+            it !in st.favoriteIds && (origin == DeleteOrigin.TIMELINE || it !in st.keptIds)
+        }
+        val targets = remaining.mapNotNull { byId[it] }
+            .filter { it.bucketName !in st.excludedBuckets }
+            .distinctBy { it.id }
+        if (targets.isEmpty()) {
+            setMessage("지울 사진이 없습니다.")
+            return
+        }
+        startDeleteTargets(targets, origin)
+    }
+
     private fun startDeleteTargets(targets: List<GalleryPhoto>, origin: DeleteOrigin) {
         val resolver = getApplication<Application>().contentResolver
         deleteOrigin = origin
@@ -1244,15 +1354,98 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             }
 
             DeleteChannel.NONE -> Unit
+
+            DeleteChannel.RESTORE -> {
+                val ids = restoreIds
+                restoreIds = emptyList()
+                deleteChannel = DeleteChannel.NONE
+                if (approved) finishRestore(ids) else setMessage("복원을 취소했어요.")
+            }
         }
     }
 
     fun onDeleteLaunchFailed(reason: String?) {
+        val wasRestore = deleteChannel == DeleteChannel.RESTORE
         deleteChannel = DeleteChannel.NONE
         pendingSystemIds = emptyList()
+        restoreIds = emptyList()
         legacyQueue.clear()
         legacyDeleted.clear()
-        setMessage("삭제 확인창을 열지 못했어요${if (reason.isNullOrBlank()) "" else ": $reason"}")
+        if (wasRestore) {
+            setMessage("복원 확인창을 열지 못했어요${if (reason.isNullOrBlank()) "" else ": $reason"} — 삼성 갤러리 → ≡ → 휴지통에서도 복구할 수 있어요.")
+        } else {
+            setMessage("삭제 확인창을 열지 못했어요${if (reason.isNullOrBlank()) "" else ": $reason"}")
+        }
+    }
+
+    // ── ♻️ OS 30일 휴지통 조회·복원 (v1.5.0 · Android 11+) ───────────────────
+
+    /** OS 휴지통 목록을 다시 읽는다 (쉼표 없이 UI에서 호출) */
+    fun loadTrash() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            _state.update { it.copy(trashPhotos = emptyList(), trashLoading = false, trashLoaded = true) }
+            return
+        }
+        if (_state.value.trashLoading) return
+        _state.update { it.copy(trashLoading = true) }
+        viewModelScope.launch {
+            val list = withContext(Dispatchers.IO) {
+                runCatching { repository.loadTrashedImages() }.getOrDefault(emptyList())
+            }
+            _state.update { it.copy(trashPhotos = list, trashLoading = false, trashLoaded = true) }
+        }
+    }
+
+    /**
+     * ♻️ 선택한 휴지통 사진을 원래 갤러리로 복원한다.
+     * MediaStore.createTrashRequest(resolver, uris, false) → OS 확인창 → 승인 시 즉시 복원.
+     */
+    fun restoreTrashed(ids: Collection<Long>) {
+        val st = _state.value
+        if (!TrashRestoreRules.canListTrash(Build.VERSION.SDK_INT)) {
+            setMessage("♻️ 휴지통 복원은 Android 11 이상에서 지원돼요. 삼성 갤러리 → ≡ → 휴지통에서 복구해 주세요.")
+            return
+        }
+        val targets = TrashRestoreRules.restoreTargets(ids, st.trashPhotos.map { it.id })
+        if (targets.isEmpty()) {
+            setMessage("♻️ 복원할 사진을 먼저 선택해 주세요.")
+            return
+        }
+        val byId = st.trashPhotos.associateBy { it.id }
+        val uris = targets.mapNotNull { byId[it]?.uri }
+        if (uris.isEmpty()) {
+            setMessage("♻️ 복원할 사진을 찾지 못했어요.")
+            return
+        }
+        try {
+            // setTrash = false → 휴지통에서 꺼내 원래 위치로 복원
+            val pending = MediaStore.createTrashRequest(
+                getApplication<Application>().contentResolver,
+                uris,
+                TrashRestoreRules.RESTORE_SET_TRASH
+            )
+            restoreIds = targets
+            deleteChannel = DeleteChannel.RESTORE
+            _state.update { it.copy(pendingPlan = DeletePlan.RestoreTrashed(pending.intentSender, targets)) }
+        } catch (t: Throwable) {
+            restoreIds = emptyList()
+            deleteChannel = DeleteChannel.NONE
+            setMessage("♻️ 복원 요청을 만들지 못했어요: ${t.message ?: "알 수 없는 오류"}")
+        }
+    }
+
+    private fun finishRestore(ids: List<Long>) {
+        if (ids.isEmpty()) {
+            setMessage("복원된 사진이 없어요.")
+            return
+        }
+        val idSet = ids.toSet()
+        _state.update { st -> st.copy(trashPhotos = st.trashPhotos.filterNot { it.id in idSet }) }
+        setMessage("♻️ 사진 ${ids.size}장을 원래 갤러리로 복원했어요. 갤러리를 새로고침할게요.")
+        // 복원 완료 후 갤러리·휴지통을 자동으로 새로고침한다
+        loadAttempted = false
+        loadGallery()
+        loadTrash()
     }
 
     private fun finishDelete(ids: List<Long>, trashed: Boolean) {
@@ -1289,9 +1482,76 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             persistSession()
         }
         setMessage(
-            if (trashed) "🗑 사진 ${ids.size}장을 30일 휴지통으로 옮겼어요. 휴지통에서 30일 안에 되돌릴 수 있어요."
+            if (trashed) "🗑 사진 ${ids.size}장을 30일 휴지통으로 옮겼어요. ♻️ 휴지통 복원 버튼으로 30일 안에 되돌릴 수 있어요."
             else "사진 ${ids.size}장을 정리했어요."
         )
+        if (trashed) loadTrash()
+    }
+
+    // ── 📍 GPS 보강 (v1.5.0 · EXIF 위치만 읽어 기존 캐시에 채움 · 기기 안에서만) ────────
+
+    /**
+     * 위치 권한이 허용된 경우, 특징 캐시에 GPS가 없는(또는 v1.4.1 이전 캐시) 사진의
+     * EXIF 위치만 읽어 캐시를 보강한다. 재분석 없이도 바로 장소별 묶음이 동작하게 한다.
+     */
+    fun enrichGpsIfPermitted() {
+        val app = getApplication<Application>()
+        if (!hasLocationPermission(app)) return
+        if (gpsEnrichJob?.isActive == true) return
+        val photos = _state.value.filteredPhotos
+        val candidates = photos.filter { p ->
+            val f = cachedFeatureOf(p)
+            val tried = synchronized(gpsTried) { p.id in gpsTried }
+            f != null && f.lat == null && !tried
+        }
+        if (candidates.isEmpty()) return
+        _state.update { it.copy(gpsEnriching = true) }
+        gpsEnrichJob = viewModelScope.launch {
+            val toSave: MutableList<CachedFeature> = Collections.synchronizedList(ArrayList())
+            val updated = AtomicInteger(0)
+            try {
+                coroutineScope {
+                    val permits = Semaphore(ANALYSIS_PARALLELISM)
+                    candidates.map { photo ->
+                        async(Dispatchers.IO) {
+                            permits.withPermit {
+                                val loc = try {
+                                    analyzer.readLocation(photo.uri)
+                                } catch (t: Throwable) {
+                                    null
+                                }
+                                synchronized(gpsTried) { gpsTried.add(photo.id) }
+                                if (loc != null) {
+                                    val f = cachedFeatureOf(photo)
+                                    if (f != null && f.lat == null) {
+                                        val enriched = f.copy(lat = loc.first, lon = loc.second)
+                                        putCache(photo, enriched)
+                                        toSave.add(CachedFeature(photo.id, photo.dateModifiedMs, enriched))
+                                        updated.incrementAndGet()
+                                    }
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+                val batch = synchronized(toSave) { toSave.toList() }
+                if (batch.isNotEmpty()) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        runCatching { featureStore.append(batch) }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // GPS 보강 실패는 치명적이지 않다 — 날짜·시간 묶음으로 계속 동작
+            }
+            val n = updated.get()
+            _state.update { it.copy(gpsEnriching = false) }
+            if (n > 0 && _state.value.phase == Phase.RESULT) {
+                setMessage("📍 사진 ${n}장의 촬영 위치를 읽어 장소별로 묶었어요.")
+                regroup()
+            }
+        }
     }
 
     fun consumePlan() {
@@ -1390,6 +1650,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         super.onCleared()
         analysisJob?.cancel()
         regroupJob?.cancel()
+        gpsEnrichJob?.cancel()
         analyzer.close()
         // 대기 중인 저장이 모두 끝난 뒤 마지막 세션과 메모를 한 번 더 남긴다 (분석 중 닫혀도 이어하기 유지)
         runCatching {
@@ -1418,5 +1679,16 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         fun requiredMediaPermission(): String =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.READ_MEDIA_IMAGES
             else Manifest.permission.READ_EXTERNAL_STORAGE
+
+        /** 📍 사진 위치 정보(EXIF GPS) 읽기 권한 — Android 10+ 에서만 의미가 있으며, 선택 권한이다 */
+        fun hasLocationPermission(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+            return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+
+        /** 위치 권한을 요청해야 하는지 (Android 10+ 이고 아직 허용되지 않았을 때) */
+        fun needsLocationPermission(context: Context): Boolean =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasLocationPermission(context)
     }
 }

@@ -13,6 +13,65 @@ object SafeDeletePolicy {
 
 enum class SwipeOrigin { MEMORY, TIMELINE }
 
+/**
+ * ♻️ OS 휴지통 복원 규칙 (v1.5.0 · 순수 Kotlin · 자가 점검 가능)
+ *
+ * Android 11(API 30)+ 에서는 MediaStore.createTrashRequest(resolver, uris, setTrash) 로
+ * 휴지통 이동(setTrash=true)과 복원(setTrash=false)을 모두 수행한다.
+ * 복원은 반드시 [RESTORE_SET_TRASH](false) 로 요청해야 원래 갤러리 위치로 되돌아간다.
+ */
+object TrashRestoreRules {
+    /** 휴지통 조회·복원 API 를 쓸 수 있는 최소 API 레벨 (Android 11) */
+    const val TRASH_API = 30
+
+    /** createTrashRequest(resolver, uris, false) — 휴지통에서 꺼내 원래 위치로 복원 */
+    const val RESTORE_SET_TRASH = false
+
+    fun canListTrash(apiLevel: Int): Boolean = apiLevel >= TRASH_API
+
+    /** isRestore=true 면 setTrash=false, 휴지통으로 보내기(isRestore=false) 면 setTrash=true */
+    fun setTrashFlag(isRestore: Boolean): Boolean = !isRestore
+
+    /** 사용자가 고른 id 중 지금 휴지통 목록에 실제로 있는 id만 복원 대상으로 삼는다 */
+    fun restoreTargets(selectedIds: Collection<Long>, availableIds: Collection<Long>): List<Long> {
+        val available = availableIds.toSet()
+        return selectedIds.filter { it in available }.distinct()
+    }
+
+    /** 휴지통 만료(DATE_EXPIRES)까지 남은 일수 (올림, 이미 지났으면 0) */
+    fun daysLeft(expiresAtMs: Long, nowMs: Long): Int {
+        if (expiresAtMs <= 0L) return 0
+        val diff = expiresAtMs - nowMs
+        if (diff <= 0L) return 0
+        return ((diff + 86_400_000L - 1L) / 86_400_000L).toInt()
+    }
+
+    /**
+     * 휴지통 행 포함 여부 — Android 11+ 쿼리에서 QUERY_ARG_MATCH_TRASHED=MATCH_ONLY 가 동작하지 않거나
+     * MATCH_ONLY 를 무시하고 전체 행을 돌려주는 기기 호환을 위해 IS_TRASHED 값을 함께 확인한다.
+     * [isTrashed] 가 -1 이면 컬럼을 읽을 수 없는 경우로, MATCH_ONLY 조회일 때만 휴지통으로 인정한다.
+     */
+    fun rowMatchesTrash(isTrashed: Int, matchOnlySupported: Boolean): Boolean =
+        if (isTrashed < 0) matchOnlySupported else isTrashed == 1
+}
+
+/**
+ * 🧐 '삭제 전 최종 검토' 시트 규칙 (v1.5.0 · 순수 Kotlin · 자가 점검 가능)
+ *
+ * 추천으로 골랐더라도 사용자가 시트에서 탭해 제외한 사진(→ 남김)과 즐겨찾기는
+ * 절대 삭제 대상에 남지 않는다.
+ */
+object DeleteReviewRules {
+    /** 최초 후보 중 제외(남김)·즐겨찾기·없는 id를 뺀 실제로 휴지통으로 보낼 id 목록 */
+    fun remaining(candidateIds: List<Long>, excludedIds: Set<Long>, favoriteIds: Set<Long>): List<Long> =
+        candidateIds.filter { it !in excludedIds && it !in favoriteIds }.distinct()
+
+    fun canConfirm(remainingCount: Int): Boolean = remainingCount > 0
+
+    fun confirmLabel(remainingCount: Int): String =
+        if (remainingCount > 0) "선택한 ${remainingCount}장 휴지통으로 보내기" else "남길 사진만 있어요"
+}
+
 enum class SwipeAction { KEEP, DELETE, FAVORITE }
 
 data class SwipeUndoEntry(

@@ -4,7 +4,9 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -114,6 +116,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -125,6 +128,7 @@ import com.bestphoto.cleaner.analysis.PhotoScoring
 import com.bestphoto.cleaner.analysis.YearAlbumPicker
 import com.bestphoto.cleaner.data.AlbumSummary
 import com.bestphoto.cleaner.data.DatePeriod
+import com.bestphoto.cleaner.data.DeleteReviewRules
 import com.bestphoto.cleaner.data.GalleryPhoto
 import com.bestphoto.cleaner.data.Growth
 import com.bestphoto.cleaner.data.GrowthProfile
@@ -139,6 +143,8 @@ import com.bestphoto.cleaner.data.SwipeAction
 import com.bestphoto.cleaner.data.SwipeOrigin
 import com.bestphoto.cleaner.data.Timeline
 import com.bestphoto.cleaner.data.TimelineUnit
+import com.bestphoto.cleaner.data.TrashRestoreRules
+import com.bestphoto.cleaner.data.TrashedPhoto
 import com.bestphoto.cleaner.data.ViewSize
 import com.bestphoto.cleaner.data.YearAlbumExporter
 import kotlinx.coroutines.launch
@@ -159,11 +165,23 @@ fun PhotoCleanerApp(viewModel: PhotoCleanerViewModel = viewModel()) {
     val permission = remember { PhotoCleanerViewModel.requiredMediaPermission() }
     var deniedOnce by rememberSaveable { mutableStateOf(false) }
 
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.onLocationPermissionResult(granted)
+    }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
             viewModel.onPermissionGranted()
+            // v1.5.0 — 사진 접근이 허용되면 선택 위치 권한(장소별 묶음용)을 이어서 한 번 더 묻는다.
+            // 거부해도 날짜·시간 기준으로 그대로 동작한다.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED
+            ) {
+                runCatching { locationPermissionLauncher.launch(Manifest.permission.ACCESS_MEDIA_LOCATION) }
+            }
         } else {
             deniedOnce = true
             viewModel.onPermissionDenied()
@@ -210,6 +228,15 @@ fun PhotoCleanerApp(viewModel: PhotoCleanerViewModel = viewModel()) {
                 viewModel.consumePlan()
             }
 
+            is DeletePlan.RestoreTrashed -> {
+                try {
+                    deleteSenderLauncher.launch(IntentSenderRequest.Builder(plan.sender).build())
+                    viewModel.consumePlan()
+                } catch (t: Throwable) {
+                    viewModel.onDeleteLaunchFailed(t.message)
+                }
+            }
+
             else -> Unit
         }
     }
@@ -221,7 +248,15 @@ fun PhotoCleanerApp(viewModel: PhotoCleanerViewModel = viewModel()) {
             onOpenSettings = { openAppSettings(context) }
         )
     } else {
-        HomeScreen(state = state, viewModel = viewModel)
+        HomeScreen(
+            state = state,
+            viewModel = viewModel,
+            onRequestLocationPermission = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runCatching { locationPermissionLauncher.launch(Manifest.permission.ACCESS_MEDIA_LOCATION) }
+                }
+            }
+        )
     }
 }
 
@@ -334,7 +369,7 @@ private fun PermissionScreen(
         }
         Spacer(Modifier.height(8.dp))
         Text(
-            "사진 접근 권한은 갤러리 읽기 전용으로만 쓰이며, 사진 위치 정보(ACCESS_MEDIA_LOCATION)는 요청하지 않아요.\n분석 결과·즐겨찾기·세션 정보도 앱 내부 저장소에만 저장되고 외부로 나가지 않아요.",
+            "사진 접근 권한은 갤러리 읽기 전용이며, 위치 정보(ACCESS_MEDIA_LOCATION)는 날짜·시간·장소별 묶음에만 기기 안에서 쓰이는 선택 권한이에요. 거부해도 날짜·시간별로 정상 동작해요.\n분석 결과·위치·즐겨찾기·세션 정보도 앱 내부 저장소에만 저장되고 외부로 나가지 않아요.",
             fontSize = 11.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -359,7 +394,11 @@ private fun PermissionBullet(emoji: String, title: String, body: String) {
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
+private fun HomeScreen(
+    state: UiState,
+    viewModel: PhotoCleanerViewModel,
+    onRequestLocationPermission: () -> Unit
+) {
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(state.message) {
         val msg = state.message
@@ -369,8 +408,10 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
         }
     }
 
-    var showDeleteConfirm by rememberSaveable { mutableStateOf(false) }
-    var showTimelineDeleteConfirm by rememberSaveable { mutableStateOf(false) }
+    // 🧐 v1.5.0 — '삭제 전 최종 검토' 시트: 버튼을 누른 시점의 후보 목록을 그대로 가지고 열린다
+    var reviewOrigin by remember { mutableStateOf<PhotoCleanerViewModel.DeleteOrigin?>(null) }
+    var reviewPhotos by remember { mutableStateOf<List<GalleryPhoto>>(emptyList()) }
+    var showTrash by rememberSaveable { mutableStateOf(false) }
     var compareKey by rememberSaveable { mutableStateOf<Long?>(null) }
     var compareStartId by rememberSaveable { mutableStateOf<Long?>(null) }
     var previewPhotoId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -523,6 +564,15 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
     val openPick: (Int) -> Unit = { y -> showPickYear = y }
     val openFolderExclude: () -> Unit = { showFolderExclude = true }
 
+    val openReview: (PhotoCleanerViewModel.DeleteOrigin, List<GalleryPhoto>) -> Unit = { origin, photos ->
+        reviewOrigin = origin
+        reviewPhotos = photos
+    }
+    val openTrash: () -> Unit = {
+        viewModel.loadTrash()
+        showTrash = true
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -531,15 +581,17 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                 photoOnly = photoOnly,
                 onTogglePhotoOnly = { photoOnly = !photoOnly },
                 onSelfCheck = viewModel::openSelfCheck,
-                onRefresh = viewModel::loadGallery
+                onRefresh = { viewModel.loadGallery(); viewModel.loadTrash() },
+                trashCount = state.trashPhotos.size,
+                onOpenTrash = openTrash
             )
         },
         bottomBar = {
             when (state.tab) {
                 HomeTab.MEMORY -> {
                     if (state.phase == Phase.RESULT && deletePhotos.isNotEmpty()) {
-                        DeleteBottomBar("정리할 ${deletePhotos.size}장 삭제 · ${formatBytes(deleteBytes)}") {
-                            showDeleteConfirm = true
+                        DeleteBottomBar("🧐 정리할 ${deletePhotos.size}장 최종 검토 · ${formatBytes(deleteBytes)}") {
+                            openReview(PhotoCleanerViewModel.DeleteOrigin.MEMORY, deletePhotos)
                         }
                     }
                 }
@@ -551,7 +603,7 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                             bytes = timelineSelectedBytes,
                             onFavorite = { viewModel.favoriteMany(timelineSelectedPhotos.map { it.id }) },
                             onKeep = { viewModel.keepTimelineMany(timelineSelectedPhotos.map { it.id }) },
-                            onDelete = { showTimelineDeleteConfirm = true }
+                            onDelete = { openReview(PhotoCleanerViewModel.DeleteOrigin.TIMELINE, timelineSelectedPhotos) }
                         )
                     }
                 }
@@ -611,7 +663,10 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                         swipeOrigin = SwipeOrigin.MEMORY
                     },
                     onOpenPick = openPick,
-                    onOpenFolderExclude = openFolderExclude
+                    onOpenFolderExclude = openFolderExclude,
+                    trashCount = state.trashPhotos.size,
+                    onOpenTrash = openTrash,
+                    onRequestLocationPermission = onRequestLocationPermission
                 )
 
                 HomeTab.CALENDAR -> CalendarTabScreen(
@@ -693,62 +748,37 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
         }
     }
 
-    if (showDeleteConfirm) {
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("정리할 사진 ${deletePhotos.size}장을 휴지통으로 보낼까요?") },
-            text = {
-                Text(
-                    "정리 대상으로 남은 ${deletePhotos.size}장(약 ${formatBytes(deleteBytes)})을 안드로이드 30일 휴지통으로 안전하게 옮겨요.\n" +
-                        "휴지통에서 30일 안에 되돌릴 수 있고, 다음에 뜨는 안드로이드 시스템 확인창에서 최종 승인하면 정리돼요.\n\n" +
-                        "남길 사진 ${keptCount}장과 ⭐ 즐겨찾기 ${state.favoriteIds.size}장, 🚫 제외 폴더 사진은 그대로 보호돼요."
-                )
+    // 🧐 v1.5.0 삭제 전 최종 검토 시트 — 바로 OS 휴지통 요청을 띄우지 않고 썸네일로 먼저 확인한다
+    val originNow = reviewOrigin
+    if (originNow != null && reviewPhotos.isNotEmpty()) {
+        DeleteReviewDialog(
+            origin = originNow,
+            photos = reviewPhotos,
+            keptIds = state.keptIds,
+            favoriteIds = state.favoriteIds,
+            timelineSelectedIds = state.timelineSelectedIds,
+            onTogglePhoto = { id ->
+                when (originNow) {
+                    PhotoCleanerViewModel.DeleteOrigin.MEMORY -> viewModel.toggleKeep(id)
+                    PhotoCleanerViewModel.DeleteOrigin.TIMELINE -> viewModel.toggleTimelineSelection(id)
+                }
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDeleteConfirm = false
-                        viewModel.startDelete()
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError
-                    )
-                ) { Text("🗑 휴지통으로 이동") }
+            onConfirm = { ids ->
+                viewModel.startDeleteIds(ids, originNow)
+                reviewOrigin = null
+                reviewPhotos = emptyList()
             },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) { Text("취소") }
-            }
+            onDismiss = { reviewOrigin = null; reviewPhotos = emptyList() }
         )
     }
 
-    if (showTimelineDeleteConfirm) {
-        AlertDialog(
-            onDismissRequest = { showTimelineDeleteConfirm = false },
-            title = { Text("선택한 사진 ${timelineSelectedPhotos.size}장을 휴지통으로 보낼까요?") },
-            text = {
-                Text(
-                    "타임라인·달력에서 체크한 사진 ${timelineSelectedPhotos.size}장(약 ${formatBytes(timelineSelectedBytes)})을 " +
-                        "안드로이드 30일 휴지통으로 안전하게 옮겨요.\n" +
-                        "휴지통에서 30일 안에 되돌릴 수 있고, 다음에 뜨는 안드로이드 시스템 확인창에서 최종 승인하면 정리돼요.\n\n" +
-                        "체크하지 않은 사진과 ⭐ 즐겨찾기 사진은 그대로 유지돼요."
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showTimelineDeleteConfirm = false
-                        viewModel.startTimelineDelete()
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError
-                    )
-                ) { Text("🗑 휴지통으로 이동") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showTimelineDeleteConfirm = false }) { Text("취소") }
-            }
+    // ♻️ v1.5.0 OS 휴지통 복원 모달 (Android 11+)
+    if (showTrash) {
+        TrashDialog(
+            state = state,
+            onRestore = { ids -> viewModel.restoreTrashed(ids) },
+            onRefresh = viewModel::loadTrash,
+            onDismiss = { showTrash = false }
         )
     }
 
@@ -890,14 +920,16 @@ private fun HomeTabSwitcher(selected: HomeTab, onSelect: (HomeTab) -> Unit, modi
     }
 }
 
-// ── v1.3.1 컴팩트 상단 앱바 (1줄: 제목 · 🧪 자가점검 · 새로고침 · 📷 사진만 보기) ────────
+// ── v1.3.1 컴팩트 상단 앱바 (1줄: 제목 · ♻️ 휴지통 · 🧪 자가점검 · 새로고침 · 📷 사진만 보기) ────────
 
 @Composable
 private fun CompactTopBar(
     photoOnly: Boolean,
     onTogglePhotoOnly: () -> Unit,
     onSelfCheck: () -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    trashCount: Int,
+    onOpenTrash: () -> Unit
 ) {
     Surface(color = MaterialTheme.colorScheme.background) {
         Row(
@@ -916,6 +948,27 @@ private fun CompactTopBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            // ♻️ v1.5.0 휴지통 복원 버튼 — OS 30일 휴지통에 있는 사진이 있으면 장수를 함께 보여 준다
+            val trashShape = RoundedCornerShape(999.dp)
+            Surface(
+                shape = trashShape,
+                color = if (trashCount > 0) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                border = if (trashCount > 0) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .padding(end = 2.dp)
+                    .clip(trashShape)
+                    .clickable(onClick = onOpenTrash)
+            ) {
+                Text(
+                    if (trashCount > 0) "♻️ $trashCount" else "♻️ 복원",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (trashCount > 0) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
+                )
+            }
             Box(
                 modifier = Modifier
                     .size(40.dp)
@@ -1225,6 +1278,8 @@ private fun CompactDashboardBar(
     onSelectYear: (Int?) -> Unit,
     onOpenPick: ((Int) -> Unit)?,
     onOpenFolderExclude: () -> Unit,
+    trashCount: Int = 0,
+    onOpenTrash: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -1290,7 +1345,9 @@ private fun CompactDashboardBar(
                 )
             }
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -1331,7 +1388,26 @@ private fun CompactDashboardBar(
                         )
                     }
                 }
-                Spacer(Modifier.weight(1f))
+                // ♻️ v1.5.0 휴지통 복원 버튼 — 삭제해 보니 원치 않은 사진이 있어도 여기서 원래 갤러리로 되돌린다
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (trashCount > 0) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    border = if (trashCount > 0) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenTrash)
+                ) {
+                    Text(
+                        if (trashCount > 0) "♻️ 휴지통 복원 ($trashCount)" else "♻️ 휴지통 복원",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (trashCount > 0) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                    )
+                }
+                Spacer(Modifier.width(2.dp))
             }
         }
     }
@@ -1641,6 +1717,361 @@ private fun TimelineSelectionBar(
     }
 }
 
+// ── 🧐 v1.5.0 삭제 전 최종 검토 시트 — 탭해서 제외(→ 남김) · 남은 사진만 휴지통으로 ─────────
+
+@Composable
+private fun DeleteReviewDialog(
+    origin: PhotoCleanerViewModel.DeleteOrigin,
+    photos: List<GalleryPhoto>,
+    keptIds: Set<Long>,
+    favoriteIds: Set<Long>,
+    timelineSelectedIds: Set<Long>,
+    onTogglePhoto: (Long) -> Unit,
+    onConfirm: (List<Long>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val candidateIds = remember(photos) { photos.map { it.id } }
+    val excludedIds = remember(candidateIds, keptIds, timelineSelectedIds, origin) {
+        when (origin) {
+            PhotoCleanerViewModel.DeleteOrigin.MEMORY -> candidateIds.filter { it in keptIds }.toSet()
+            PhotoCleanerViewModel.DeleteOrigin.TIMELINE -> candidateIds.filter { it !in timelineSelectedIds }.toSet()
+        }
+    }
+    val remaining = remember(candidateIds, excludedIds, favoriteIds) {
+        DeleteReviewRules.remaining(candidateIds, excludedIds, favoriteIds)
+    }
+    val remainingBytes = remember(remaining, photos) {
+        val map = photos.associateBy { it.id }
+        remaining.sumOf { map[it]?.sizeBytes ?: 0L }
+    }
+    val removedCount = candidateIds.size - remaining.size
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "🧐 삭제 전 최종 검토",
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 17.sp,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    "사진을 탭하면 삭제에서 빼고 '남김'으로 바꿔요. 다시 탭하면 되돌아와요.\n" +
+                        "남은 사진만 안드로이드 30일 휴지통으로 보내고, 다음 단계에서 시스템 확인창이 한 번 더 떠요.",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 17.sp
+                )
+                Text(
+                    "삭제 예정 ${remaining.size}장 · ${formatBytes(remainingBytes)}" +
+                        if (removedCount > 0) "  ·  제외(남김) ${removedCount}장" else "",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 350.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    gridItems(photos, key = { "rv-${it.id}" }) { photo ->
+                        val willDelete = photo.id in remaining
+                        val shape = RoundedCornerShape(10.dp)
+                        Box(
+                            modifier = Modifier
+                                .aspectRatio(1f)
+                                .clip(shape)
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .clickable { onTogglePhoto(photo.id) }
+                        ) {
+                            AsyncImage(
+                                model = photo.uri,
+                                contentDescription = photo.displayName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(if (willDelete) Modifier else Modifier.graphicsLayer(alpha = 0.35f))
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (willDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(4.dp)
+                            ) {
+                                Text(
+                                    if (willDelete) "✓ 삭제" else "✕ 남김",
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = if (willDelete) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                Button(
+                    onClick = { onConfirm(remaining) },
+                    enabled = DeleteReviewRules.canConfirm(remaining.size),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text(
+                        DeleteReviewRules.confirmLabel(remaining.size),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("취소", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+// ── ♻️ v1.5.0 OS 휴지통 복원 모달 — 선택 복원 / 전체 복원 ────────────────────
+
+@Composable
+private fun TrashDialog(
+    state: UiState,
+    onRestore: (List<Long>) -> Unit,
+    onRefresh: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val trash = state.trashPhotos
+    var selected by remember { mutableStateOf(setOf<Long>()) }
+    val validIds = remember(trash) { trash.map { it.id }.toSet() }
+    val selection = remember(selected, validIds) { selected.filterTo(HashSet()) { it in validIds } }
+    val now = remember(trash.size, state.trashLoaded) { System.currentTimeMillis() }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "♻️ 휴지통 복원",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 17.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onRefresh) { Text("↻ 새로고침", fontSize = 12.sp) }
+                }
+                Text(
+                    "안드로이드 30일 휴지통에 있는 사진을 골라 원래 갤러리로 되돌려요. 복원은 기기 안에서 바로 이뤄지고 외부로 나가지 않아요.",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 17.sp
+                )
+                when {
+                    !TrashRestoreRules.canListTrash(Build.VERSION.SDK_INT) -> {
+                        Text(
+                            "♻️ 휴지통 복원은 Android 11 이상에서만 지원돼요.\n삼성 갤러리 → ≡ → 휴지통에서 복구해 주세요.",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            lineHeight = 18.sp
+                        )
+                    }
+                    state.trashLoading && trash.isEmpty() -> {
+                        Text("휴지통을 확인하는 중…", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    trash.isEmpty() -> {
+                        Text(
+                            "휴지통이 비어 있어요.\n이 앱으로 정리한 사진은 30일 동안 여기에 보여요.",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            lineHeight = 18.sp
+                        )
+                    }
+                    else -> {
+                        Text(
+                            "휴지통 ${trash.size}장 · 선택 ${selection.size}장",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(3),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 320.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            gridItems(trash, key = { "tr-${it.id}" }) { p ->
+                                val sel = p.id in selection
+                                val days = TrashRestoreRules.daysLeft(p.expiresAtMs, now)
+                                val shape = RoundedCornerShape(10.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .aspectRatio(1f)
+                                        .clip(shape)
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .then(if (sel) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape) else Modifier)
+                                        .clickable { selected = if (sel) selection - p.id else selection + p.id },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("🖼", fontSize = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    AsyncImage(
+                                        model = p.uri,
+                                        contentDescription = p.displayName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    if (sel) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .align(Alignment.TopStart)
+                                                .padding(4.dp)
+                                        ) {
+                                            Text(
+                                                "✓",
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    if (p.expiresAtMs > 0L) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomCenter)
+                                                .fillMaxWidth()
+                                                .background(Color.Black.copy(alpha = 0.55f))
+                                        ) {
+                                            Text(
+                                                if (days > 0) "${days}일 남음" else "만료 임박",
+                                                color = Color.White,
+                                                fontSize = 9.sp,
+                                                maxLines = 1,
+                                                textAlign = TextAlign.Center,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    selected = if (selection.size == validIds.size && validIds.isNotEmpty()) emptySet() else validIds
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 44.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp)
+                            ) {
+                                Text(
+                                    if (selection.size == validIds.size && validIds.isNotEmpty()) "선택 해제" else "전체 선택",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Button(
+                                onClick = { onRestore(validIds.toList()) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 44.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp)
+                            ) {
+                                Text(
+                                    "전체 복원 (${trash.size})",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Button(
+                            onClick = { onRestore(selection.toList()) },
+                            enabled = selection.isNotEmpty(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text(
+                                if (selection.isNotEmpty()) "♻️ 선택한 ${selection.size}장 복원" else "♻️ 복원할 사진을 선택하세요",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                // OS 정책: 다른 앱(삼성 갤러리 등)에서 삭제한 사진은 이 목록에 보이지 않을 수 있다
+                Text(
+                    "여기서 보이지 않는 사진은 삼성 갤러리 → ≡ → 휴지통에서 복구할 수 있습니다.",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 15.sp
+                )
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("닫기", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
 // ── ✨ 추억 추천 탭 ─────────────────────────────────────────────────────
 
 private data class MemorySection(
@@ -1653,7 +2084,7 @@ private data class MemorySection(
     val totalPhotos: Int get() = multi.sumOf { it.photos.size } + singles.size
 }
 
-/** 추억 추천 그룹을 날짜별 또는 폴더(앨범)별 섹션으로 묶는다 (순수 계산) */
+/** 추억 추천 그룹을 시간·장소별 세션 / 날짜별 / 폴더(앨범)별 섹션으로 묶는다 (순수 계산) */
 private fun buildMemorySections(groups: List<PhotoGroupUi>, basis: GroupBasis): List<MemorySection> {
     class Acc(val title: String) {
         val multi = ArrayList<PhotoGroupUi>()
@@ -1666,6 +2097,11 @@ private fun buildMemorySections(groups: List<PhotoGroupUi>, basis: GroupBasis): 
         val key: String
         val title: String
         when (basis) {
+            GroupBasis.TIME_PLACE -> {
+                // v1.5.0 — 같은 날짜·시간·장소 세션끼리만 한 섹션으로 묶인다
+                key = g.sessionKey ?: Timeline.dateKeyOf(first.dateTakenMs)
+                title = g.sessionTitle ?: Timeline.dateTitleOf(first.dateTakenMs)
+            }
             GroupBasis.DATE -> {
                 key = Timeline.dateKeyOf(first.dateTakenMs)
                 title = Timeline.dateTitleOf(first.dateTakenMs)
@@ -1688,6 +2124,10 @@ private fun buildMemorySections(groups: List<PhotoGroupUi>, basis: GroupBasis): 
         MemorySection(key, acc.title, sub, acc.multi, acc.singles)
     }
     return when (basis) {
+        GroupBasis.TIME_PLACE -> sections.sortedWith(
+            compareBy<MemorySection> { if (it.key.startsWith(Timeline.UNKNOWN_KEY)) 1 else 0 }
+                .thenByDescending { it.key }
+        )
         GroupBasis.DATE -> sections.sortedWith(
             compareBy<MemorySection> { if (it.key == Timeline.UNKNOWN_KEY) 1 else 0 }
                 .thenByDescending { it.key }
@@ -1727,7 +2167,10 @@ private fun MemoryTabContent(
     onOpenCompareSideBySide: (Long) -> Unit,
     onOpenSwipe: () -> Unit,
     onOpenPick: (Int) -> Unit,
-    onOpenFolderExclude: () -> Unit
+    onOpenFolderExclude: () -> Unit,
+    trashCount: Int = 0,
+    onOpenTrash: () -> Unit = {},
+    onRequestLocationPermission: () -> Unit = {}
 ) {
     val statText = when (state.phase) {
         Phase.RESULT -> "${yearTotal}장 · 정리 ${deleteCount}장 (${formatBytes(deleteBytes)})"
@@ -1743,7 +2186,14 @@ private fun MemoryTabContent(
     val sections = remember(state.groups, state.groupBasis, selectedDateKey) {
         val groups = if (selectedDateKey == null) state.groups else state.groups.mapNotNull { g ->
             val ps = g.photos.filter { Timeline.dateKeyOf(it.photo.dateTakenMs) == selectedDateKey }
-            if (ps.isEmpty()) null else PhotoGroupUi(ps, g.bestSharp)
+            if (ps.isEmpty()) null else PhotoGroupUi(
+                ps,
+                g.bestSharp,
+                sessionKey = g.sessionKey,
+                sessionTitle = g.sessionTitle,
+                sessionTimeLabel = g.sessionTimeLabel,
+                sessionPlaceLabel = g.sessionPlaceLabel
+            )
         }
         buildMemorySections(groups, state.groupBasis)
     }
@@ -1795,7 +2245,9 @@ private fun MemoryTabContent(
                         excludedCount = excludedCount,
                         onSelectYear = viewModel::setYearFilter,
                         onOpenPick = onOpenPick,
-                        onOpenFolderExclude = onOpenFolderExclude
+                        onOpenFolderExclude = onOpenFolderExclude,
+                        trashCount = trashCount,
+                        onOpenTrash = onOpenTrash
                     )
                     CalendarCard(
                         calYear = calYear,
@@ -1875,7 +2327,9 @@ private fun MemoryTabContent(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     Row(
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         GroupBasis.entries.forEach { b ->
@@ -1884,14 +2338,70 @@ private fun MemoryTabContent(
                                                 onClick = { viewModel.setGroupBasis(b) },
                                                 label = {
                                                     Text(
-                                                        "${b.icon} ${b.label}",
+                                                        b.shortLabel,
                                                         fontSize = 12.sp,
                                                         maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
+                                                        softWrap = false
                                                     )
-                                                },
-                                                modifier = Modifier.weight(1f)
+                                                }
                                             )
+                                        }
+                                    }
+                                    Text(
+                                        when (state.groupBasis) {
+                                            GroupBasis.TIME_PLACE ->
+                                                "📍 같은 날짜 · 2시간 이내 · 같은 장소(800m 이내, GPS 없으면 30분) 사진 세션 안에서만 비슷한 사진을 묶고 추천 컷을 골라요."
+                                            GroupBasis.DATE -> "📅 같은 날짜 사진 안에서 비슷한 사진을 묶어요."
+                                            GroupBasis.FOLDER -> "📁 같은 폴더(앨범) 안에서 비슷한 사진을 묶어요."
+                                        },
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        lineHeight = 16.sp
+                                    )
+                                    // 📍 v1.5.0 휴지통 복원 버튼 (설정 안에서도 한 번 누를 수 있게)
+                                    OutlinedButton(
+                                        onClick = onOpenTrash,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 44.dp),
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text(
+                                            if (trashCount > 0) "♻️ 휴지통 복원 (${trashCount}장)" else "♻️ 휴지통 복원",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    // 📍 위치 권한 상태 — 선택 권한, 거부해도 날짜·시간으로 동작
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        Text(
+                                            if (state.hasLocationPermission) {
+                                                "📍 위치 정보 권한 허용됨 — 사진 EXIF의 촬영 위치를 기기 안에서만 읽어 장소별로 묶어요."
+                                            } else {
+                                                "📍 위치 권한을 허용하면 사진의 촬영 위치(EXIF GPS)를 기기 안에서만 읽어 ‘전북 익산시 부근’처럼 장소별로 묶어요. 거부해도 날짜·시간별로 동작해요."
+                                            },
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            lineHeight = 16.sp
+                                        )
+                                        if (!state.hasLocationPermission) {
+                                            OutlinedButton(
+                                                onClick = onRequestLocationPermission,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 44.dp),
+                                                shape = RoundedCornerShape(12.dp)
+                                            ) {
+                                                Text(
+                                                    "📍 위치 권한 허용하고 장소별로 묶기",
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 13.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                         }
                                     }
                                 }

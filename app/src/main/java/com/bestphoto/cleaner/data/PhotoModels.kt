@@ -136,15 +136,35 @@ data class AlbumSummary(
     val count: Int
 )
 
-/** 추억 추천(비슷한 사진 묶음)을 보여 주는 기준: 날짜별 / 폴더(앨범)별 */
-enum class GroupBasis(val key: String, val label: String, val icon: String) {
-    DATE("date", "날짜별 묶음", "📅"),
-    FOLDER("folder", "폴더(앨범)별 묶음", "📁");
+/**
+ * 추억 추천(비슷한 사진 묶음)을 보여 주는 기준 (v1.5.0 — 📍 시간·장소별이 기본값)
+ * - [TIME_PLACE]: 같은 날짜 · 시간 간격 2시간 이내 · GPS 800m 이내(또는 GPS 없으면 30분) 세션을 먼저 나누고,
+ *   그 세션 '내부에서만' 유사 사진을 묶는다. 다른 장소·시간대 사진이 섞이는 현상을 원천 차단한다.
+ * - [DATE]: 날짜별 묶음 (세션 구분 없이 전체 유사 사진 묶음)
+ * - [FOLDER]: 폴더(앨범)별 묶음
+ */
+enum class GroupBasis(val key: String, val label: String, val icon: String, val shortLabel: String) {
+    TIME_PLACE("place_time", "시간·장소별 묶음", "📍", "📍 시간·장소별"),
+    DATE("date", "날짜별 묶음", "📅", "📅 날짜별"),
+    FOLDER("folder", "폴더(앨범)별 묶음", "📁", "📁 폴더별");
 
     companion object {
-        fun fromKey(key: String?): GroupBasis = entries.firstOrNull { it.key == key } ?: DATE
+        /** v1.5.0 기본값은 📍 시간·장소별 (옛 세션에 저장된 date/folder는 그대로 유지) */
+        fun fromKey(key: String?): GroupBasis = entries.firstOrNull { it.key == key } ?: TIME_PLACE
     }
 }
+
+/** MediaStore OS 휴지통에 들어 있는 사진 한 장 (v1.5.0 · Android 11/API 30+ 전용) */
+data class TrashedPhoto(
+    val id: Long,
+    val uri: Uri,
+    val displayName: String,
+    /** 촬영 시각(밀리초). 없으면 수정 시각 */
+    val dateTakenMs: Long,
+    val sizeBytes: Long,
+    /** 자동 완전 삭제까지 남은 만료 시각(밀리초, DATE_EXPIRES). 0이면 알 수 없음 */
+    val expiresAtMs: Long
+)
 
 /** 사진 보기 크기: 1열 큰 피드 / 2열 큰 카드 / 3열 모아보기 / 4열 모아보기(v1.4.0) */
 enum class ViewSize(val key: String, val label: String, val shortLabel: String, val columns: Int) {
