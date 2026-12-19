@@ -441,12 +441,15 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
             lastYearFilter = state.yearFilter
         }
         val y = state.yearFilter ?: return@LaunchedEffect
+        val months = dayCounts.keys
+            .filter { it.startsWith(String.format(Locale.US, "%04d-", y)) }
+            .mapNotNull { it.substring(5, 7).toIntOrNull() }
         if (y != calYear) {
             calYear = y
-            val months = dayCounts.keys
-                .filter { it.startsWith(String.format(Locale.US, "%04d-", y)) }
-                .mapNotNull { it.substring(5, 7).toIntOrNull() }
             months.maxOrNull()?.let { calMonth = it }
+        } else if (months.isNotEmpty() && calMonth !in months) {
+            // 선택한 해에 사진이 없는 달을 보고 있으면 사진이 있는 가장 최근 달로 옮긴다
+            calMonth = months.max()
         }
     }
     val dateFilteredPhotos = remember(state.filteredPhotos, selectedDateKey) {
