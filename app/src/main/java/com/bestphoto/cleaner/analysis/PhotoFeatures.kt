@@ -46,7 +46,9 @@ data class PhotoFeatures(
     /** 정면 응시도 (0..1) — headEulerAngleY(좌우) · Z(기울기)가 작을수록 1에 가깝다 */
     val faceFacingFront: Float,
     /** 따뜻한 색감 (0..1) — R-B 평균 차이를 0.5 중심으로 정규화. 노을·살구빛·아기 피부톤에 높다 */
-    val warmth: Float
+    val warmth: Float,
+    /** 얼굴이 사진 가장자리에서 잘렸는지 (0..1) — 경계에 닿은 얼굴의 비율. v1.4.1 추천 감점용, 옛 캐시는 0 */
+    val faceClipped: Float = 0f
 ) {
     override fun equals(other: Any?): Boolean = this === other
     override fun hashCode(): Int = System.identityHashCode(this)

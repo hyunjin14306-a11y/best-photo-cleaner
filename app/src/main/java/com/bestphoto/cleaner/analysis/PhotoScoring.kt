@@ -134,26 +134,50 @@ object PhotoScoring {
 
     // ── v1.2.0: '귀엽고 추억이 될 만한 컷' 추억 추천 점수와 감성 배지 ─────────────
 
+    /** 선명도가 이 값보다 낮은 컷은 흔들림·초점 이탈로 보고 추천 점수를 깎는다 (v1.4.1) */
+    const val BLUR_FLOOR = 0.30f
+
     /**
      * 귀엽고 추억이 될 만한 컷 점수 (0..100).
      * 인물이 있는 사진: 얼굴 크기(면적 비율) · 환한 미소 · 또렷한 눈 · 정면 응시 · 선명도 · 노출 · 따뜻한 색감.
      * 인물이 없는 사진(풍경·사물): 선명도 · 노출 · 따뜻한 색감·색감 · 삼분할 구도.
      * 각 분기의 가중치 합은 정확히 1.0이다.
+     * v1.4.1 — 심하게 흔들리거나 초점이 나간 컷(선명도 < BLUR_FLOOR), 눈 감은 인물 컷,
+     *           얼굴이 가장자리에서 잘린 컷은 감점해 추천 1순위가 되지 않도록 한다.
      */
     fun memorableScore(f: PhotoFeatures): Float {
-        val total = if (f.hasFace) {
+        val base: Float
+        val crisp: Float
+        if (f.hasFace) {
             val size = clamp01(f.faceAreaRatio / 0.16f)
             val smile = clamp01(f.smileAvg ?: 0.35f)
             val eyes = clamp01(f.eyeOpenAvg ?: 0.70f)
             val facing = clamp01(f.faceFacingFront)
-            val sharp = clamp01(0.6f * f.sharpPerson + 0.4f * f.faceSharpNorm)
+            crisp = clamp01(0.6f * f.sharpPerson + 0.4f * f.faceSharpNorm)
             val warm = warmScore(f)
-            0.24f * size + 0.20f * smile + 0.14f * eyes + 0.12f * facing +
-                0.12f * sharp + 0.06f * clamp01(f.expo) + 0.12f * warm
+            base = 0.24f * size + 0.20f * smile + 0.14f * eyes + 0.12f * facing +
+                0.12f * crisp + 0.06f * clamp01(f.expo) + 0.12f * warm
         } else {
-            val sharp = clamp01(f.sharpTravel)
+            crisp = clamp01(f.sharpTravel)
             val warm = warmScore(f)
-            0.34f * sharp + 0.20f * clamp01(f.expo) + 0.26f * warm + 0.20f * clamp01(f.thirds)
+            base = 0.34f * crisp + 0.20f * clamp01(f.expo) + 0.26f * warm + 0.20f * clamp01(f.thirds)
+        }
+        var total = clamp01(base)
+        // 흔들림·초점 이탈 감점 (최대 45%)
+        if (crisp < BLUR_FLOOR) {
+            val blur = (BLUR_FLOOR - crisp) / BLUR_FLOOR
+            total *= 1f - 0.45f * blur
+        }
+        if (f.hasFace) {
+            // 눈 감은 컷 감점 (최대 22%)
+            val eye = f.eyeOpenAvg
+            if (eye != null && eye < 0.40f) {
+                total *= 1f - 0.22f * ((0.40f - eye) / 0.40f).coerceIn(0f, 1f)
+            }
+            // 얼굴이 가장자리에서 잘린 컷 감점 (최대 15%)
+            if (f.faceClipped > 0f) {
+                total *= 1f - 0.15f * clamp01(f.faceClipped)
+            }
         }
         return 100f * clamp01(total)
     }

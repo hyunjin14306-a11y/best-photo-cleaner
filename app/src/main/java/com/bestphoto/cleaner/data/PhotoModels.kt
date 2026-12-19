@@ -72,17 +72,44 @@ enum class ShootMode(
     }
 }
 
-/** 유사 사진 묶기 민감도 (64-bit dHash 해밍 거리 · 연사 창 30초) */
+/**
+ * 유사 사진 묶기 민감도 (v1.4.1 — 시간 창 + 색상 분포 AND 게이트)
+ *
+ * - [exactMax]: 시간과 무관하게 '완전 동일·재저장본'으로 볼 64-bit dHash 해밍 거리 상한
+ * - [burstMax]: 연사 창([burstWindowMs] 30초 / LOOSE 60초) 안에서 허용할 해밍 상한
+ * - [nearTimeMax]: 같은 촬영 시간대([nearWindowMs] 15분 / LOOSE 30분) 안에서 허용할 해밍 상한
+ * - [colorMax]: 4×4 색상 분포 평균 차이(|ΔRGB|/255) 상한 — 모든 매칭 경로에 공통으로 적용
+ * 그보다 오래 떨어진 사진은 [exactMax] 수준(거의 똑같은 컷)만 묶는다.
+ */
 enum class Sensitivity(
     val key: String,
     val label: String,
-    val globalMax: Int,
+    val exactMax: Int,
     val burstMax: Int,
+    val nearTimeMax: Int,
+    val burstWindowMs: Long,
+    val nearWindowMs: Long,
+    val colorMax: Float,
     val desc: String
 ) {
-    STRICT("strict", "엄격", 8, 20, "거의 똑같은 사진만 · 해밍 ≤8 · 연사 ≤20"),
-    NORMAL("normal", "보통", 10, 22, "비슷한 연사·중복 컷 · 해밍 ≤10 · 연사 ≤22"),
-    LOOSE("loose", "느슨", 12, 24, "조금 다른 구도까지 · 해밍 ≤12 · 연사 ≤24");
+    STRICT(
+        "strict", "엄격",
+        exactMax = 3, burstMax = 7, nearTimeMax = 5,
+        burstWindowMs = 30_000L, nearWindowMs = 15 * 60_000L, colorMax = 0.030f,
+        desc = "거의 똑같은 컷만 · 동일≤3 · 연사(30초)≤7 · 같은 시간대(15분)≤5 · 색상 일치 필수"
+    ),
+    NORMAL(
+        "normal", "보통",
+        exactMax = 4, burstMax = 10, nearTimeMax = 6,
+        burstWindowMs = 30_000L, nearWindowMs = 15 * 60_000L, colorMax = 0.050f,
+        desc = "비슷한 연사·중복 컷 · 동일≤4 · 연사(30초)≤10 · 같은 시간대(15분)≤6 · 색상 일치 필수"
+    ),
+    LOOSE(
+        "loose", "느슨",
+        exactMax = 5, burstMax = 12, nearTimeMax = 8,
+        burstWindowMs = 60_000L, nearWindowMs = 30 * 60_000L, colorMax = 0.075f,
+        desc = "조금 다른 구도까지 · 동일≤5 · 연사(60초)≤12 · 같은 시간대(30분)≤8 · 색상 일치 필수"
+    );
 
     companion object {
         fun fromKey(key: String?): Sensitivity = entries.firstOrNull { it.key == key } ?: NORMAL

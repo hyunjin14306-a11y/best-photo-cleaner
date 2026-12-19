@@ -455,10 +455,21 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
         var maxFaceRatio = 0f
         var facingSum = 0f
         var facingCnt = 0
+        var clippedCnt = 0
+        val edgeMarginX = aw * 0.015f
+        val edgeMarginY = ah * 0.015f
         for (face in faces) {
             val bb = face.boundingBox
             val fw = max(0, bb.width()).toFloat() * scaleX
             val fh = max(0, bb.height()).toFloat() * scaleY
+            // v1.4.1 — 얼굴이 사진 가장자리에서 잘렸는지 (경계에 닿은 얼굴은 추천에서 감점)
+            val bbLeft = bb.left * scaleX
+            val bbTop = bb.top * scaleY
+            val bbRight = bb.right * scaleX
+            val bbBottom = bb.bottom * scaleY
+            if (bbLeft <= edgeMarginX || bbTop <= edgeMarginY || bbRight >= aw - edgeMarginX || bbBottom >= ah - edgeMarginY) {
+                clippedCnt++
+            }
             val ratio = (fw * fh) / n
             faceArea += ratio
             if (ratio > maxFaceRatio) maxFaceRatio = ratio
@@ -478,6 +489,7 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
         faceArea = clamp01(faceArea)
         val faceAreaRatio = clamp01(maxFaceRatio)
         val faceFacingFront = if (facingCnt > 0) clamp01(facingSum / facingCnt) else 0f
+        val faceClipped = if (faces.isEmpty()) 0f else clamp01(clippedCnt.toFloat() / faces.size)
 
         // 표정 점수: 눈 감으면 큰 감점, 활짝 웃으면 가산점
         val mood: Float
@@ -519,7 +531,8 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
             faceSharpNorm = fsharpN,
             faceAreaRatio = faceAreaRatio,
             faceFacingFront = faceFacingFront,
-            warmth = warmth
+            warmth = warmth,
+            faceClipped = faceClipped
         )
     }
 

@@ -2,6 +2,7 @@ package com.bestphoto.cleaner.data
 
 import android.content.Context
 import com.bestphoto.cleaner.analysis.PhotoFeatures
+import com.bestphoto.cleaner.analysis.PhotoGrouping
 import org.json.JSONObject
 import java.io.BufferedWriter
 import java.io.File
@@ -111,13 +112,13 @@ class FeatureCacheStore(context: Context) {
             return sb.toString()
         }
 
-        private fun decodeGrid(text: String): FloatArray {
+        private fun decodeGrid(text: String): FloatArray? {
+            if (text.length < GRID_SIZE * 2) return null
             val out = FloatArray(GRID_SIZE)
-            if (text.length < GRID_SIZE * 2) return out
             for (i in 0 until GRID_SIZE) {
                 val hi = HEX.indexOf(text[i * 2])
                 val lo = HEX.indexOf(text[i * 2 + 1])
-                if (hi < 0 || lo < 0) continue
+                if (hi < 0 || lo < 0) return null
                 out[i] = ((hi shl 4) or lo).toFloat()
             }
             return out
@@ -153,6 +154,8 @@ class FeatureCacheStore(context: Context) {
             o.put("fa", finite(f.faceAreaRatio))
             o.put("fr", finite(f.faceFacingFront))
             o.put("wm", finite(f.warmth))
+            // v1.4.1 — 얼굴 가장자리 잘림 (옛 캐시에는 없음 → decode에서 0)
+            o.put("fclip", finite(f.faceClipped))
             return o.toString()
         }
 
@@ -163,14 +166,18 @@ class FeatureCacheStore(context: Context) {
                 val id = o.getLong("id")
                 val mod = o.getLong("mod")
                 val dHash = java.lang.Long.parseUnsignedLong(o.getString("dHash"), 16)
+                // v1.4.1 — colorGrid가 없거나 손상(전부 0 등)된 옛 캐시는 무효 처리해 재분석 대상으로 돌린다
+                val grid = decodeGrid(o.optString("grid", "")) ?: return null
+                if (!PhotoGrouping.isValidColorGrid(grid)) return null
                 val hasFace = o.optInt("hf", 0) == 1
                 // v1.2.0 이전 캐시에는 추억 추천 신호가 없다 → 재분석 없이 쓸 수 있는 보수적 기본값
                 val faceAreaRatio = if (o.has("fa")) o.optDouble("fa", 0.0).toFloat() else if (hasFace) 0.08f else 0f
                 val faceFacingFront = if (o.has("fr")) o.optDouble("fr", 0.0).toFloat() else if (hasFace) 0.70f else 0f
                 val warmth = if (o.has("wm")) o.optDouble("wm", 0.5).toFloat() else 0.5f
+                val faceClipped = if (o.has("fclip")) o.optDouble("fclip", 0.0).toFloat() else 0f
                 val features = PhotoFeatures(
                     dHash = dHash,
-                    colorGrid = decodeGrid(o.optString("grid", "")),
+                    colorGrid = grid,
                     sharpCenter = o.getDouble("sC").toFloat(),
                     sharpWhole = o.getDouble("sW").toFloat(),
                     sharpHalf = o.getDouble("sH").toFloat(),
@@ -191,7 +198,8 @@ class FeatureCacheStore(context: Context) {
                     faceSharpNorm = o.getDouble("fsn").toFloat(),
                     faceAreaRatio = faceAreaRatio,
                     faceFacingFront = faceFacingFront,
-                    warmth = warmth
+                    warmth = warmth,
+                    faceClipped = faceClipped
                 )
                 CachedFeature(id, mod, features)
             } catch (_: Throwable) {

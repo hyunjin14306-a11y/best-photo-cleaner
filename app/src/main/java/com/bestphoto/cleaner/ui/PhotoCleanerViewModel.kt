@@ -746,7 +746,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val items = ArrayList<ClusteredPhoto<GalleryPhoto>>(photos.size)
         for (p in photos) {
             val f = features[p.id] ?: continue
-            items.add(ClusteredPhoto(p, p.dateTakenMs, f))
+            // v1.4.1 — 가로/세로 방향 게이트용으로 원본 width/height도 넘긴다
+            items.add(ClusteredPhoto(p, p.dateTakenMs, f, p.width, p.height))
         }
         // '비슷한 사진 아님(그룹 풀기)'으로 표시된 사진은 클러스터링에서 빠져 각자 낱장 그룹이 된다
         val clusters = PhotoGrouping.clusterWithUngrouped(items, sens) { it.id in ungrouped }
@@ -823,7 +824,14 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                         appliedPending = restored != null
                         // 즐겨찾기는 어떤 경우에도 남길 사진 집합에 포함된다
                         val favKept = cur.favoriteIds.filterTo(HashSet()) { it in groupIds }
-                        val kept = if (!restored.isNullOrEmpty()) restored + favKept else comp.keptIds + favKept
+                        // v1.4.1 — 새 그룹핑에서도 사용자가 직접 바꿔 둔 '남김'(keptIds)을 유지한다.
+                        // (예전에는 민감도·모드 변경 시 기본 추천으로 되돌아가 사용자가 명시적으로 남긴 사진이
+                        //  다시 정리 대상이 될 수 있었다. 세션의 keptIds 중 새 그룹에 남아 있는 것만 보존한다.)
+                        val kept = when {
+                            restored != null -> restored + favKept
+                            keptCustomized -> cur.keptIds.filterTo(HashSet()) { it in groupIds } + favKept
+                            else -> comp.keptIds + favKept
+                        }
                         cur.copy(
                             phase = Phase.RESULT,
                             groups = comp.groups,

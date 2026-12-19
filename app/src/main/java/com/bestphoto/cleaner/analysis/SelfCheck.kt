@@ -25,8 +25,8 @@ import com.bestphoto.cleaner.data.YearAlbumExporter
 
 /**
  * 🧪 앱 안에서 바로 돌려 보는 자가 점검.
- * 네트워크·사진 없이도 dHash 해밍 거리, 연사 창, Union-Find 그룹핑,
- * 민감도 경계, 눈 뜸/웃음 채점, 모드별 점수 공식이 정상인지 확인한다.
+ * 네트워크·사진 없이도 dHash 해밍 거리, 연사·시간대 창, Anchor·Complete-Linkage 그룹핑,
+ * 색상·방향·인물유무 게이트, 민감도 경계, 눈 뜸/웃음 채점, 모드별 점수 공식이 정상인지 확인한다.
  */
 object SelfCheck {
 
@@ -44,39 +44,47 @@ object SelfCheck {
             results.add(Result("64-bit dHash 해밍 거리", ok, "같음=$h0 · 1비트=$h1 · 반대=64→$h64"))
         }
 
-        // 2) 연사 창 30초 안/밖: 해밍 15비트(전역 ≤10 초과, 연사 ≤22 이내)
+        // 2) 연사 창 30초 안/밖 (v1.4.1): 해밍 9비트(연사 ≤10, 같은 시간대 ≤6 초과) · 같은 색상
         run {
             val a = baseFeatures(dHash = 0x0F0F0F0F0F0F0000L)
-            val b = baseFeatures(dHash = 0x0F0F0F0F0F0F0000L xor 0x7FFFL, colorOffset = 100f)
+            val b = baseFeatures(dHash = 0x0F0F0F0F0F0F0000L xor 0x1FFL) // 해밍 9비트 · 같은 색상
             val d = PhotoGrouping.hamming(a.dHash, b.dHash)
-            val near = PhotoGrouping.isMatch(a, 1_000_000L, b, 1_005_000L, Sensitivity.NORMAL) // 5초 뒤
-            val far = PhotoGrouping.isMatch(a, 1_000_000L, b, 1_200_000L, Sensitivity.NORMAL) // 200초 뒤
-            val ok = d == 15 && near && !far
-            results.add(Result("연사 창(30초)", ok, "해밍=${d} · 5초뒤 묶음=$near · 200초뒤 분리=${!far}"))
+            val near = PhotoGrouping.isMatch(a, 1_000_000L, 4000, 3000, b, 1_005_000L, 4000, 3000, Sensitivity.NORMAL) // 5초 뒤 → 연사
+            val far = PhotoGrouping.isMatch(a, 1_000_000L, 4000, 3000, b, 1_200_000L, 4000, 3000, Sensitivity.NORMAL) // 200초 뒤 → 같은 시간대(≤6) 초과
+            val ok = d == 9 && near && !far
+            results.add(Result("연사 창(30초)·시간대 분리(v1.4.1)", ok, "해밍=${d} · 5초뒤 연사 묶음=$near · 200초뒤 분리=${!far}"))
         }
 
-        // 3) 민감도 경계: 해밍 11비트(색상 다름, 시간 멂) → 엄격 X · 보통 X · 느슨 O
+        // 3) 민감도 경계 (v1.4.1): 같은 색상일 때 해밍·시간 창에 따른 엄격/보통/느슨
         run {
-            val a = baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL)
-            val b = baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL xor 0x7FFL, colorOffset = 100f)
-            val d = PhotoGrouping.hamming(a.dHash, b.dHash)
-            val strict = PhotoGrouping.isMatch(a, 0L, b, 0L, Sensitivity.STRICT)
-            val normal = PhotoGrouping.isMatch(a, 0L, b, 0L, Sensitivity.NORMAL)
-            val loose = PhotoGrouping.isMatch(a, 0L, b, 0L, Sensitivity.LOOSE)
-            val ok = d == 11 && !strict && !normal && loose
-            results.add(Result("민감도 경계(엄격/보통/느슨)", ok, "해밍=${d} → 엄격=$strict · 보통=$normal · 느슨=$loose"))
+            val base = baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL)
+            val dayMs = 3 * 24 * 3600_000L
+            // (a) 먼 시간(3일) 해밍 4 → 완전 동일 수준: 엄격(≤3) X · 보통(≤4) O · 느슨(≤5) O
+            val h4 = baseFeatures(dHash = base.dHash xor 0xFL)
+            val s4 = PhotoGrouping.isMatch(base, 1_000_000L, 4000, 3000, h4, 1_000_000L + dayMs, 4000, 3000, Sensitivity.STRICT)
+            val n4 = PhotoGrouping.isMatch(base, 1_000_000L, 4000, 3000, h4, 1_000_000L + dayMs, 4000, 3000, Sensitivity.NORMAL)
+            val l4 = PhotoGrouping.isMatch(base, 1_000_000L, 4000, 3000, h4, 1_000_000L + dayMs, 4000, 3000, Sensitivity.LOOSE)
+            // (b) 연사 10초 해밍 11 → 엄격(≤7) X · 보통(≤10) X · 느슨(≤12) O
+            val h11 = baseFeatures(dHash = base.dHash xor 0x7FFL)
+            val s11 = PhotoGrouping.isMatch(base, 1_000_000L, 4000, 3000, h11, 1_010_000L, 4000, 3000, Sensitivity.STRICT)
+            val n11 = PhotoGrouping.isMatch(base, 1_000_000L, 4000, 3000, h11, 1_010_000L, 4000, 3000, Sensitivity.NORMAL)
+            val l11 = PhotoGrouping.isMatch(base, 1_000_000L, 4000, 3000, h11, 1_010_000L, 4000, 3000, Sensitivity.LOOSE)
+            val d4 = PhotoGrouping.hamming(base.dHash, h4.dHash)
+            val d11 = PhotoGrouping.hamming(base.dHash, h11.dHash)
+            val ok = d4 == 4 && !s4 && n4 && l4 && d11 == 11 && !s11 && !n11 && l11
+            results.add(Result("민감도 경계(엄격/보통/느슨 · v1.4.1)", ok, "3일뒤 해밍4: 엄격=$s4·보통=$n4·느슨=$l4 · 연사 해밍11: 엄격=$s11·보통=$n11·느슨=$l11"))
         }
 
-        // 4) Union-Find 그룹핑: 비슷한 2장 + 다른 2장 → 클러스터 2개(2장, 2장)
+        // 4) Anchor(대표 시드) 클러스터링: 비슷한 2장(연사) + 다른 2장 → 클러스터 2개(2장, 2장)
         run {
-            val a1 = ClusteredPhoto("A1", 10_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL))
-            val a2 = ClusteredPhoto("A2", 12_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0EL)) // 1비트 차이
-            val b1 = ClusteredPhoto("B1", 20_000_000L, baseFeatures(dHash = 0x2AAA55552AAA5555L, colorOffset = 100f))
-            val b2 = ClusteredPhoto("B2", 20_002_000L, baseFeatures(dHash = 0x2AAA55552AAA5554L, colorOffset = 100f))
+            val a1 = ClusteredPhoto("A1", 10_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL), 4000, 3000)
+            val a2 = ClusteredPhoto("A2", 12_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0EL), 4000, 3000) // 1비트 차이 · 2초 뒤
+            val b1 = ClusteredPhoto("B1", 20_000_000L, baseFeatures(dHash = 0x2AAA55552AAA5555L, colorOffset = 100f), 4000, 3000)
+            val b2 = ClusteredPhoto("B2", 20_002_000L, baseFeatures(dHash = 0x2AAA55552AAA5554L, colorOffset = 100f), 4000, 3000)
             val clusters = PhotoGrouping.cluster(listOf(a1, a2, b1, b2), Sensitivity.NORMAL)
             val sizes = clusters.map { it.size }
             val ok = clusters.size == 2 && sizes.all { it == 2 }
-            results.add(Result("Union-Find 유사 그룹핑", ok, "클러스터 ${clusters.size}개 · 크기 $sizes"))
+            results.add(Result("Anchor 유사 그룹핑(연사)", ok, "클러스터 ${clusters.size}개 · 크기 $sizes"))
         }
 
         // 5) 눈 뜸·웃음 채점: 눈 부릅뜨고 활짝 웃음 > 눈 감고 무표정
@@ -149,7 +157,8 @@ object SelfCheck {
                 faceSharpNorm = 0.59f,
                 faceAreaRatio = 0.17f,
                 faceFacingFront = 0.83f,
-                warmth = 0.71f
+                warmth = 0.71f,
+                faceClipped = 0.33f
             )
             val line = FeatureCacheStore.encode(CachedFeature(1234567890123L, 1797000000000L, f))
             val back = FeatureCacheStore.decode(line)
@@ -167,12 +176,13 @@ object SelfCheck {
                 g.expo == f.expo && g.expoGroup == f.expoGroup && g.balance == f.balance && g.mood == f.mood &&
                 g.groupMood == f.groupMood && g.faceCount == f.faceCount && g.hasFace == f.hasFace &&
                 g.eyeOpenAvg == f.eyeOpenAvg && g.smileAvg == null && g.faceSharpNorm == f.faceSharpNorm && gridOk &&
-                g.faceAreaRatio == f.faceAreaRatio && g.faceFacingFront == f.faceFacingFront && g.warmth == f.warmth
+                g.faceAreaRatio == f.faceAreaRatio && g.faceFacingFront == f.faceFacingFront && g.warmth == f.warmth &&
+                g.faceClipped == f.faceClipped
             results.add(
                 Result(
                     "분석 캐시(특징) 직렬화 왕복",
                     ok,
-                    "dHash(음수 64비트)·48색 격자·표정(null 포함)·얼굴 면적/정면/따뜻함 왕복 일치=$ok · 사진 1장 ${line.length}바이트"
+                    "dHash(음수 64비트)·48색 격자·표정(null 포함)·얼굴 면적/정면/따뜻함/잘림 왕복 일치=$ok · 사진 1장 ${line.length}바이트"
                 )
             )
         }
@@ -254,8 +264,9 @@ object SelfCheck {
             val h5 = built.entries.getOrNull(5) as? Timeline.Entry.Header
             val m0 = built.months.getOrNull(0)
             val m1 = built.months.getOrNull(1)
+            // 같은 날 안에서는 최신 촬영 시각이 먼저(Timeline.sortedPhotos 최신순) — 10시 사진 2번이 9시 사진 1번보다 앞
             val ok = built.entries.size == 7 &&
-                h0?.count == 2 && h0.title == "2026년 12월 18일 (금)" && h0.photoIds == listOf(1L, 2L) &&
+                h0?.count == 2 && h0.title == "2026년 12월 18일 (금)" && h0.photoIds == listOf(2L, 1L) &&
                 h3?.dateKey == "2026-12-01" && h3.count == 1 &&
                 h5?.dateKey == "2026-11-20" && h5.count == 1 &&
                 built.months.size == 2 &&
@@ -342,9 +353,9 @@ object SelfCheck {
 
         // 14) 🔓 비슷한 사진 아님(그룹 풀기): 묶음에서 빼면 낱장으로 분리된다
         run {
-            val a1 = ClusteredPhoto("A1", 10_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL))
-            val a2 = ClusteredPhoto("A2", 12_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0EL))
-            val a3 = ClusteredPhoto("A3", 14_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0DL))
+            val a1 = ClusteredPhoto("A1", 10_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL), 4000, 3000)
+            val a2 = ClusteredPhoto("A2", 12_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0EL), 4000, 3000)
+            val a3 = ClusteredPhoto("A3", 14_000L, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0DL), 4000, 3000)
             val clusters = PhotoGrouping.clusterWithUngrouped(listOf(a1, a2, a3), Sensitivity.NORMAL) { it == "A2" }
             val sizes = clusters.map { it.size }.sorted()
             val ok = clusters.size == 2 && sizes == listOf(1, 2) &&
@@ -684,7 +695,195 @@ object SelfCheck {
             )
         }
 
+        // 27) 🚫 v1.4.1 야외 아기 사진 vs 실내 문 사진 오매칭 방지 (색상 게이트 + 인물 유무)
+        run {
+            val outdoorGrid = sceneGrid(90f, 140f, 70f, 14f)   // 야외 나무·데크 (초록·갈색)
+            val indoorGrid = sceneGrid(228f, 226f, 220f, 4f)   // 실내 흰 벽·문
+            val baby = baseFeatures(dHash = 0x3C3C3C3C3C3C3C3CL, colorGrid = outdoorGrid, hasFace = true)
+            val door = baseFeatures(dHash = 0x3C3C3C3C3C3C3C3CL xor 0x3FL, colorGrid = indoorGrid, hasFace = true) // 해밍 6 (옛 전역 ≤10이면 매칭)
+            val d = PhotoGrouping.hamming(baby.dHash, door.dHash)
+            val oldWouldMatch = d <= 10
+            val burstTime = PhotoGrouping.isMatch(baby, 1_000_000L, 3000, 4000, door, 1_005_000L, 3000, 4000, Sensitivity.NORMAL) // 5초 뒤 연사여도 분리
+            val farTime = PhotoGrouping.isMatch(baby, 1_000_000L, 3000, 4000, door, 1_000_000L + 86_400_000L, 3000, 4000, Sensitivity.LOOSE)
+            val cd = PhotoGrouping.colorDiff(outdoorGrid, indoorGrid)
+            // 같은 야외 아기 연사(색 거의 같음 · 해밍 5 · 3초 뒤)는 묶여야 한다
+            val baby2 = baseFeatures(dHash = baby.dHash xor 0x1FL, colorGrid = sceneGrid(92f, 142f, 72f, 14f), hasFace = true)
+            val legit = PhotoGrouping.isMatch(baby, 1_000_000L, 3000, 4000, baby2, 1_003_000L, 3000, 4000, Sensitivity.NORMAL)
+            // 인물 유무가 다르면 해시·색상·시각이 같아도 분리
+            val noFace = baseFeatures(dHash = baby.dHash, colorGrid = outdoorGrid, hasFace = false)
+            val faceGate = PhotoGrouping.isMatch(baby, 1_000_000L, 3000, 4000, noFace, 1_002_000L, 3000, 4000, Sensitivity.LOOSE)
+            val ok = d == 6 && oldWouldMatch && cd > Sensitivity.LOOSE.colorMax && !burstTime && !farTime && legit && !faceGate
+            results.add(
+                Result(
+                    "🚫 야외 아기 vs 실내 문 오매칭 방지(v1.4.1)",
+                    ok,
+                    "야외↔실내 해밍=$d(옛 규칙이면 매칭=$oldWouldMatch) · 색상차 ${fmt(cd)} · 5초뒤=$burstTime · 하루뒤=$farTime · 같은 야외 연사=$legit · 인물유무 게이트=${!faceGate}"
+                )
+            )
+        }
+
+        // 28) 🔗 v1.4.1 연쇄 합병(Chaining) 방지 — Anchor·Complete-Linkage
+        run {
+            // A-B(8) · B-C(8) · C-D(8) 는 각각 연사로 닮았지만 A-C(16) · A-D(24) 는 전혀 다르다
+            val g = sceneGrid(120f, 130f, 110f, 10f)
+            val a = ClusteredPhoto("A", 1_000_000L, baseFeatures(dHash = 0L, colorGrid = g), 4000, 3000)
+            val b = ClusteredPhoto("B", 1_005_000L, baseFeatures(dHash = 0xFFL, colorGrid = g), 4000, 3000)
+            val c = ClusteredPhoto("C", 1_010_000L, baseFeatures(dHash = 0xFFFFL, colorGrid = g), 4000, 3000)
+            val d = ClusteredPhoto("D", 1_015_000L, baseFeatures(dHash = 0xFFFFFFL, colorGrid = g), 4000, 3000)
+            val ab = PhotoGrouping.isMatch(a, b, Sensitivity.NORMAL)
+            val bc = PhotoGrouping.isMatch(b, c, Sensitivity.NORMAL)
+            val cd = PhotoGrouping.isMatch(c, d, Sensitivity.NORMAL)
+            val ac = PhotoGrouping.isMatch(a, c, Sensitivity.NORMAL)
+            val clusters = PhotoGrouping.cluster(listOf(a, b, c, d), Sensitivity.NORMAL)
+            val groups = clusters.map { cl -> cl.map { it.item }.joinToString("") }.sorted()
+            // 대표(X)와는 맞아도 기존 멤버(Y)와 맞지 않으면 들이지 않는다 (Complete-Linkage)
+            val x = ClusteredPhoto("X", 1_000_000L, baseFeatures(dHash = 0L, colorGrid = g), 4000, 3000)
+            val y = ClusteredPhoto("Y", 1_001_000L, baseFeatures(dHash = 0x1FFL, colorGrid = g), 4000, 3000)   // X와 9비트
+            val z = ClusteredPhoto("Z", 1_002_000L, baseFeatures(dHash = 0x3FE00L, colorGrid = g), 4000, 3000) // X와 9비트 · Y와 18비트
+            val cl2 = PhotoGrouping.cluster(listOf(x, y, z), Sensitivity.NORMAL)
+            val sizes2 = cl2.map { it.size }.sorted()
+            val memberGate = sizes2 == listOf(1, 2) &&
+                cl2.any { it.size == 2 && it.map { p -> p.item }.toSet() == setOf("X", "Y") } &&
+                cl2.any { it.size == 1 && it[0].item == "Z" }
+            val ok = ab && bc && cd && !ac && clusters.size == 2 && groups == listOf("AB", "CD") && memberGate
+            results.add(
+                Result(
+                    "🔗 연쇄 합병(Chaining) 방지(v1.4.1)",
+                    ok,
+                    "A-B=$ab·B-C=$bc·C-D=$cd(각 해밍8) · A-C=$ac(해밍16) → 묶음 ${groups.joinToString(" / ")}(옛 Union-Find는 4장 한 묶음) · 멤버 전원 일치 게이트=$memberGate"
+                )
+            )
+        }
+
+        // 29) ⏱ v1.4.1 시간 간격 분리 — 연사 / 같은 시간대 / 먼 시간(재저장본만)
+        run {
+            val g = sceneGrid(100f, 120f, 90f, 8f)
+            val f0 = baseFeatures(dHash = 0L, colorGrid = g)
+            val d4 = baseFeatures(dHash = 0xFL, colorGrid = g)   // 해밍 4
+            val d5 = baseFeatures(dHash = 0x1FL, colorGrid = g)  // 해밍 5
+            val d9 = baseFeatures(dHash = 0x1FFL, colorGrid = g) // 해밍 9
+            val t0 = 1_000_000L
+            fun m(ff: PhotoFeatures, dtMs: Long, s: Sensitivity = Sensitivity.NORMAL) =
+                PhotoGrouping.isMatch(f0, t0, 4000, 3000, ff, t0 + dtMs, 4000, 3000, s)
+            val burst5 = m(d5, 5_000L)           // 5초 → 연사(≤10) O
+            val near5 = m(d5, 5 * 60_000L)       // 5분 → 같은 시간대(≤6) O
+            val far5 = m(d5, 20 * 60_000L)       // 20분 → 동일(≤4) 초과 X
+            val exact4 = m(d4, 3 * 86_400_000L)  // 3일 뒤 해밍 4 → 완전 동일·재저장본 O
+            val far9 = m(d9, 10 * 60_000L)       // 10분 해밍 9 → X
+            val normal45s9 = m(d9, 45_000L)      // 45초 해밍 9 → 보통은 연사 창(30초) 밖 · 시간대 한도(≤6) 초과 X
+            val looseBurst9 = m(d9, 45_000L, Sensitivity.LOOSE) // 45초 해밍 9 → 느슨 연사(60초·≤12) O
+            val ok = burst5 && near5 && !far5 && exact4 && !far9 && !normal45s9 && looseBurst9
+            results.add(
+                Result(
+                    "⏱ 시간 간격 분리(연사·시간대·먼 시간)(v1.4.1)",
+                    ok,
+                    "해밍5: 5초=$burst5/5분=$near5/20분=$far5 · 해밍4 3일뒤(재저장본)=$exact4 · 해밍9 10분=$far9 · 해밍9 45초 보통=$normal45s9/느슨=$looseBurst9"
+                )
+            )
+        }
+
+        // 30) ↔ v1.4.1 가로/세로 방향 일치 게이트 (width/height 0이면 예외)
+        run {
+            val g = sceneGrid(110f, 115f, 100f, 6f)
+            val a = baseFeatures(dHash = 0x55L, colorGrid = g)
+            val b = baseFeatures(dHash = 0x55L xor 0x7L, colorGrid = g) // 해밍 3 · 같은 색 · 2초 뒤
+            val cross = PhotoGrouping.isMatch(a, 1_000_000L, 4000, 3000, b, 1_002_000L, 3000, 4000, Sensitivity.NORMAL) // 가로 vs 세로
+            val same = PhotoGrouping.isMatch(a, 1_000_000L, 3000, 4000, b, 1_002_000L, 3000, 4000, Sensitivity.NORMAL)
+            val unknown = PhotoGrouping.isMatch(a, 1_000_000L, 0, 0, b, 1_002_000L, 0, 0, Sensitivity.NORMAL)
+            val ok = !cross && same && unknown
+            results.add(
+                Result(
+                    "↔ 가로/세로 방향 일치 게이트(v1.4.1)",
+                    ok,
+                    "가로↔세로=$cross(차단) · 같은 세로=$same · 크기 미상(0)=$unknown(예외 통과)"
+                )
+            )
+        }
+
+        // 31) 📦 v1.4.1 클러스터 안전 상한 (연사 최대 12장 · 연사 외 최대 6장)
+        run {
+            val g = sceneGrid(80f, 90f, 70f, 5f)
+            val f = baseFeatures(dHash = 0xABCDEFL, colorGrid = g)
+            // 1초 간격 동일 컷 15장 → 연사 상한 12장 + 나머지 3장
+            val burst15 = (0 until 15).map { i -> ClusteredPhoto("B$i", 1_000_000L + i * 1_000L, f, 4000, 3000) }
+            val c15 = PhotoGrouping.cluster(burst15, Sensitivity.LOOSE).map { it.size }.sortedDescending()
+            // 1시간 간격 동일 컷 8장(연사 아님) → 상한 6장 + 나머지 2장
+            val spaced8 = (0 until 8).map { i -> ClusteredPhoto("S$i", 1_000_000L + i * 3_600_000L, f, 4000, 3000) }
+            val c8 = PhotoGrouping.cluster(spaced8, Sensitivity.NORMAL).map { it.size }.sortedDescending()
+            val ok = c15 == listOf(12, 3) && c8 == listOf(6, 2) &&
+                c15.first() <= PhotoGrouping.MAX_CLUSTER_SIZE && c8.first() <= PhotoGrouping.MAX_CLUSTER_NON_BURST
+            results.add(
+                Result(
+                    "📦 클러스터 안전 상한(연사 12 · 일반 6)(v1.4.1)",
+                    ok,
+                    "연사 1초 간격 15장 → 크기 $c15 · 1시간 간격 8장 → 크기 $c8"
+                )
+            )
+        }
+
+        // 32) 🔄 v1.4.1 업데이트 호환 — 손상·옛 캐시 무효 처리 + 옛 세션 keptIds 안전
+        run {
+            val f = baseFeatures(dHash = 0x1234L, colorGrid = sceneGrid(90f, 100f, 80f, 5f))
+            val good = FeatureCacheStore.encode(CachedFeature(77L, 1797000000000L, f))
+            // colorGrid가 전부 0인 손상 캐시 → 무효(null) → 재분석 대상
+            val zeroLine = good.replace(Regex("\"grid\":\"[0-9a-f]*\""), "\"grid\":\"" + "0".repeat(96) + "\"")
+            val zeroDecoded = FeatureCacheStore.decode(zeroLine)
+            // grid 필드가 없는 v1.0 옛 캐시 → 무효(null)
+            val noGridLine = good.replace(Regex(",\"grid\":\"[0-9a-f]*\""), "")
+            val noGridDecoded = FeatureCacheStore.decode(noGridLine)
+            // v1.2 이전 캐시(fa/fr/wm/fclip 없음) → 보수적 기본값으로 안전하게 복원
+            var oldLine = good
+            for (k in listOf("fa", "fr", "wm", "fclip")) oldLine = oldLine.replace(Regex(",\"$k\":[-0-9.eE]+"), "")
+            val oldDecoded = FeatureCacheStore.decode(oldLine)
+            val oldOk = oldDecoded != null && oldDecoded.features.faceFacingFront == 0.70f &&
+                oldDecoded.features.warmth == 0.5f && oldDecoded.features.faceClipped == 0f
+            // 새 그룹핑에서 옛 keptIds가 그룹에 없어도 안전: 그룹에 없는 남김 id는 무시되고 즐겨찾기만 보호
+            val del = MemoryRecommendation.deleteCandidates(listOf(1L, 2L, 3L), setOf(999L, 1L), setOf(2L))
+            val ok = zeroDecoded == null && noGridDecoded == null && oldOk && del == listOf(3L)
+            results.add(
+                Result(
+                    "🔄 업데이트 호환: 손상 옛 캐시 무효·keptIds 안전(v1.4.1)",
+                    ok,
+                    "grid 전부0 → ${if (zeroDecoded == null) "무효(재분석)" else "유효"} · grid 없음 → ${if (noGridDecoded == null) "무효(재분석)" else "유효"} · v1.2 이전 캐시 기본값 복원=$oldOk · 옛 keptIds 안전=${del == listOf(3L)}"
+                )
+            )
+        }
+
+        // 33) 🎯 v1.4.1 추천 선정 — 흔들림·눈 감음·얼굴 잘림은 감점
+        run {
+            val clear = baseFeatures(hasFace = true, sharp = 0.8f, eyeOpenAvg = 0.85f, smileAvg = 0.6f, faceAreaRatio = 0.15f)
+            val blurry = baseFeatures(hasFace = true, sharp = 0.05f, eyeOpenAvg = 0.85f, smileAvg = 0.6f, faceAreaRatio = 0.15f)
+            val closed = baseFeatures(hasFace = true, sharp = 0.8f, eyeOpenAvg = 0.10f, smileAvg = 0.6f, faceAreaRatio = 0.15f)
+            val clipped = baseFeatures(hasFace = true, sharp = 0.8f, eyeOpenAvg = 0.85f, smileAvg = 0.6f, faceAreaRatio = 0.15f, faceClipped = 1f)
+            val s0 = PhotoScoring.memorableScore(clear)
+            val sBlur = PhotoScoring.memorableScore(blurry)
+            val sClosed = PhotoScoring.memorableScore(closed)
+            val sClip = PhotoScoring.memorableScore(clipped)
+            val ok = s0 > sBlur + 15f && s0 > sClosed + 8f && s0 > sClip + 8f && s0 in 0f..100f
+            results.add(
+                Result(
+                    "🎯 추천 감점: 흔들림·눈 감음·얼굴 잘림(v1.4.1)",
+                    ok,
+                    "또렷=${fmt(s0)} · 흔들림=${fmt(sBlur)} · 눈감음=${fmt(sClosed)} · 얼굴 잘림=${fmt(sClip)}"
+                )
+            )
+        }
+
         return results
+    }
+
+    /** 자가 점검용 4×4×3 색상 격자 생성 (채널별 밝기 + 결정적 셀 무늬 지터) */
+    private fun sceneGrid(r: Float, g: Float, b: Float, jitter: Float = 0f): FloatArray {
+        val out = FloatArray(48)
+        for (c in 0 until 16) {
+            val dr = (((c * 7 + 3) % 5) - 2) * jitter
+            val dg = (((c * 3 + 1) % 5) - 2) * jitter
+            val db = (((c * 5 + 2) % 5) - 2) * jitter
+            out[c * 3] = (r + dr).coerceIn(0f, 255f)
+            out[c * 3 + 1] = (g + dg).coerceIn(0f, 255f)
+            out[c * 3 + 2] = (b + db).coerceIn(0f, 255f)
+        }
+        return out
     }
 
     private fun fmt(v: Float): String = String.format(java.util.Locale.US, "%.2f", v)
@@ -692,18 +891,20 @@ object SelfCheck {
     private fun baseFeatures(
         dHash: Long = 0L,
         colorOffset: Float = 0f,
+        colorGrid: FloatArray? = null,
         mood: Float = 0.5f,
         colorfulness: Float = 0.5f,
         thirds: Float = 0.5f,
         hasFace: Boolean = true,
         faceAreaRatio: Float = 0.10f,
         faceFacingFront: Float = 0.75f,
+        faceClipped: Float = 0f,
         warmth: Float = 0.5f,
         smileAvg: Float? = 0.5f,
         eyeOpenAvg: Float? = 0.8f,
         sharp: Float = 0.6f
     ): PhotoFeatures {
-        val grid = FloatArray(48) { i -> (40f + (i % 7) * 20f + colorOffset).coerceAtMost(255f) }
+        val grid = colorGrid ?: FloatArray(48) { i -> (40f + (i % 7) * 20f + colorOffset).coerceAtMost(255f) }
         return PhotoFeatures(
             dHash = dHash,
             colorGrid = grid,
@@ -727,7 +928,8 @@ object SelfCheck {
             faceSharpNorm = sharp,
             faceAreaRatio = faceAreaRatio,
             faceFacingFront = faceFacingFront,
-            warmth = warmth
+            warmth = warmth,
+            faceClipped = faceClipped
         )
     }
 }
