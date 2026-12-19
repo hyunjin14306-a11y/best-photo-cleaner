@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -72,8 +73,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -361,6 +360,9 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
     var swipeOrigin by remember { mutableStateOf<SwipeOrigin?>(null) }
     var showPickYear by rememberSaveable { mutableStateOf<Int?>(null) }
     var showFolderExclude by remember { mutableStateOf(false) }
+    // v1.3.1 — 📷 사진만 보기(상단 헤더 접기) · 메인 대시보드 달력의 선택 날짜
+    var photoOnly by rememberSaveable { mutableStateOf(false) }
+    var selectedDateKey by rememberSaveable { mutableStateOf<String?>(null) }
 
     // 🚫 제외 폴더 사진은 화면 집계·추천·삭제 어디에도 섞이지 않는다
     val visiblePhotos = remember(state.allPhotos, state.excludedBuckets) {
@@ -411,10 +413,71 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
     val yearTotal = if (yearFilter != null) (yearCounts[yearFilter] ?: 0) else visiblePhotos.size
     val excludedCount = state.excludedBuckets.size
 
-    val swipePhotos = remember(swipeOrigin) {
+    // ── v1.3.1 메인 대시보드 달력 상태 (월 이동 · 날짜별 장수 · 날짜 필터) ──────────
+    val latestPhotoDate = remember(visiblePhotos) {
+        visiblePhotos.maxByOrNull { it.dateTakenMs }?.takeIf { it.dateTakenMs > 0L }?.let { p ->
+            runCatching { LocalDate.parse(Timeline.dateKeyOf(p.dateTakenMs)) }.getOrNull()
+        }
+    }
+    var calYear by rememberSaveable { mutableIntStateOf(latestPhotoDate?.year ?: LocalDate.now().year) }
+    var calMonth by rememberSaveable { mutableIntStateOf(latestPhotoDate?.monthValue ?: LocalDate.now().monthValue) }
+    var calInitialized by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(latestPhotoDate) {
+        if (!calInitialized && latestPhotoDate != null) {
+            calYear = latestPhotoDate.year
+            calMonth = latestPhotoDate.monthValue
+            calInitialized = true
+        }
+    }
+    val dayCounts = remember(state.filteredPhotos) { Timeline.dayCounts(state.filteredPhotos) }
+    val calYearOptions = remember(dayCounts, calYear) {
+        (dayCounts.keys.mapNotNull { it.take(4).toIntOrNull() } + calYear).distinct().sortedDescending()
+    }
+    // 연도 필터를 바꾸면 그 해 사진이 있는 달로 달력을 옮기고 날짜 필터는 해제한다
+    var lastYearFilter by remember { mutableStateOf(state.yearFilter) }
+    LaunchedEffect(state.yearFilter, dayCounts) {
+        if (lastYearFilter != state.yearFilter) {
+            selectedDateKey = null
+            lastYearFilter = state.yearFilter
+        }
+        val y = state.yearFilter ?: return@LaunchedEffect
+        if (y != calYear) {
+            calYear = y
+            val months = dayCounts.keys
+                .filter { it.startsWith(String.format(Locale.US, "%04d-", y)) }
+                .mapNotNull { it.substring(5, 7).toIntOrNull() }
+            months.maxOrNull()?.let { calMonth = it }
+        }
+    }
+    val dateFilteredPhotos = remember(state.filteredPhotos, selectedDateKey) {
+        Timeline.photosOnDate(state.filteredPhotos, selectedDateKey)
+    }
+    LaunchedEffect(state.filteredPhotos, selectedDateKey) {
+        val key = selectedDateKey ?: return@LaunchedEffect
+        if (state.filteredPhotos.isNotEmpty() && state.filteredPhotos.none { Timeline.dateKeyOf(it.dateTakenMs) == key }) {
+            selectedDateKey = null
+        }
+    }
+    val dateFilteredFavorites = remember(favoritePhotos, selectedDateKey) {
+        Timeline.photosOnDate(favoritePhotos, selectedDateKey)
+    }
+    val stepCalMonth: (Long) -> Unit = { delta ->
+        val ym = YearMonth.of(calYear, calMonth).plusMonths(delta)
+        calYear = ym.year
+        calMonth = ym.monthValue
+        selectedDateKey = null
+    }
+    val selectDateKey: (String?) -> Unit = { key -> selectedDateKey = key }
+    val jumpCalMonth: (Int, Int) -> Unit = { y, m ->
+        calYear = y
+        calMonth = m
+        selectedDateKey = null
+    }
+
+    val swipePhotos = remember(swipeOrigin, dateFilteredPhotos) {
         when (swipeOrigin) {
             SwipeOrigin.MEMORY -> state.groups.filter { it.photos.size > 1 }.flatMap { it.photos }.map { it.photo }
-            SwipeOrigin.TIMELINE -> Timeline.sortedPhotos(state.filteredPhotos)
+            SwipeOrigin.TIMELINE -> Timeline.sortedPhotos(dateFilteredPhotos)
             null -> emptyList()
         }
     }
@@ -431,28 +494,11 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        "베스트 사진 정리기",
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 19.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                },
-                actions = {
-                    IconButton(onClick = viewModel::openSelfCheck) {
-                        Text("🧪", fontSize = 20.sp)
-                    }
-                    IconButton(onClick = viewModel::loadGallery) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "갤러리 새로고침")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    scrolledContainerColor = MaterialTheme.colorScheme.background
-                )
+            CompactTopBar(
+                photoOnly = photoOnly,
+                onTogglePhotoOnly = { photoOnly = !photoOnly },
+                onSelfCheck = viewModel::openSelfCheck,
+                onRefresh = viewModel::loadGallery
             )
         },
         bottomBar = {
@@ -477,12 +523,11 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
             }
         }
     ) { padding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            HomeTabSwitcher(selected = state.tab, onSelect = viewModel::setTab)
             when (state.tab) {
                 HomeTab.MEMORY -> MemoryTabContent(
                     state = state,
@@ -496,6 +541,15 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                     keptCount = keptCount,
                     deleteCount = deletePhotos.size,
                     deleteBytes = deleteBytes,
+                    photoOnly = photoOnly,
+                    selectedTab = state.tab,
+                    onSelectTab = viewModel::setTab,
+                    calYear = calYear,
+                    calMonth = calMonth,
+                    dayCounts = dayCounts,
+                    selectedDateKey = selectedDateKey,
+                    onStepMonth = stepCalMonth,
+                    onSelectDate = selectDateKey,
                     onOpenCompare = { groupKey, photoId ->
                         compareKey = groupKey
                         compareStartId = photoId
@@ -509,6 +563,17 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                     state = state,
                     viewModel = viewModel,
                     excludedCount = excludedCount,
+                    photoOnly = photoOnly,
+                    selectedTab = state.tab,
+                    onSelectTab = viewModel::setTab,
+                    calYear = calYear,
+                    calMonth = calMonth,
+                    dayCounts = dayCounts,
+                    selectedDateKey = selectedDateKey,
+                    onStepMonth = stepCalMonth,
+                    onSelectDate = selectDateKey,
+                    onJumpMonth = jumpCalMonth,
+                    yearOptions = calYearOptions,
                     onOpenPreview = { list, id ->
                         previewOverride = list
                         previewFromFavorites = false
@@ -521,10 +586,20 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                 HomeTab.TIMELINE -> TimelineScreen(
                     state = state,
                     viewModel = viewModel,
+                    photos = dateFilteredPhotos,
                     years = years,
                     yearCounts = yearCounts,
                     yearTotal = yearTotal,
                     excludedCount = excludedCount,
+                    photoOnly = photoOnly,
+                    selectedTab = state.tab,
+                    onSelectTab = viewModel::setTab,
+                    calYear = calYear,
+                    calMonth = calMonth,
+                    dayCounts = dayCounts,
+                    selectedDateKey = selectedDateKey,
+                    onStepMonth = stepCalMonth,
+                    onSelectDate = selectDateKey,
                     onOpenPreview = openPreviewFromTimeline,
                     onOpenSwipe = { swipeOrigin = SwipeOrigin.TIMELINE },
                     onOpenPick = openPick,
@@ -534,11 +609,20 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                 HomeTab.FAVORITES -> FavoritesScreen(
                     state = state,
                     viewModel = viewModel,
-                    favorites = favoritePhotos,
+                    favorites = dateFilteredFavorites,
                     years = years,
                     yearCounts = yearCounts,
                     yearTotal = yearTotal,
                     excludedCount = excludedCount,
+                    photoOnly = photoOnly,
+                    selectedTab = state.tab,
+                    onSelectTab = viewModel::setTab,
+                    calYear = calYear,
+                    calMonth = calMonth,
+                    dayCounts = dayCounts,
+                    selectedDateKey = selectedDateKey,
+                    onStepMonth = stepCalMonth,
+                    onSelectDate = selectDateKey,
                     onOpenPreview = { id ->
                         previewOverride = null
                         previewFromFavorites = true
@@ -629,11 +713,11 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
 
     val previewId = previewPhotoId
     if (previewId != null) {
-        val ordered = remember(state.filteredPhotos, favoritePhotos, previewFromFavorites, previewOverride) {
+        val ordered = remember(dateFilteredPhotos, dateFilteredFavorites, previewFromFavorites, previewOverride) {
             when {
                 previewOverride != null -> previewOverride!!
-                previewFromFavorites -> favoritePhotos
-                else -> Timeline.sortedPhotos(state.filteredPhotos)
+                previewFromFavorites -> dateFilteredFavorites
+                else -> Timeline.sortedPhotos(dateFilteredPhotos)
             }
         }
         if (ordered.any { it.id == previewId }) {
@@ -703,13 +787,11 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
 }
 
 @Composable
-private fun HomeTabSwitcher(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
+private fun HomeTabSwitcher(selected: HomeTab, onSelect: (HomeTab) -> Unit, modifier: Modifier = Modifier) {
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 12.dp, end = 12.dp, top = 0.dp, bottom = 8.dp)
+        modifier = modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier
@@ -738,6 +820,329 @@ private fun HomeTabSwitcher(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 2.dp)
                     )
+                }
+            }
+        }
+    }
+}
+
+// ── v1.3.1 컴팩트 상단 앱바 (1줄: 제목 · 🧪 자가점검 · 새로고침 · 📷 사진만 보기) ────────
+
+@Composable
+private fun CompactTopBar(
+    photoOnly: Boolean,
+    onTogglePhotoOnly: () -> Unit,
+    onSelfCheck: () -> Unit,
+    onRefresh: () -> Unit
+) {
+    Surface(color = MaterialTheme.colorScheme.background) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .height(48.dp)
+                .padding(start = 14.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "베스트 사진 정리기",
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 18.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onSelfCheck),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("🧪", fontSize = 18.sp)
+            }
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onRefresh),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.Refresh,
+                    contentDescription = "갤러리 새로고침",
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            val pillShape = RoundedCornerShape(999.dp)
+            Surface(
+                shape = pillShape,
+                color = if (photoOnly) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                border = if (photoOnly) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .padding(start = 2.dp)
+                    .clip(pillShape)
+                    .clickable(onClick = onTogglePhotoOnly)
+            ) {
+                Text(
+                    if (photoOnly) "📷 사진만 ✓" else "📷 사진만",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (photoOnly) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                )
+            }
+        }
+    }
+}
+
+// ── v1.3.1 메인 대시보드 달력 (월 이동 · 날짜별 장수 · 날짜 탭 필터/해제 · 전체 보기) ──
+
+@Composable
+private fun CalendarMonthArrow(label: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(label, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+@Composable
+private fun CalendarCard(
+    calYear: Int,
+    calMonth: Int,
+    counts: Map<String, Int>,
+    selectedDateKey: String?,
+    onStepMonth: (Long) -> Unit,
+    onSelectDate: (String?) -> Unit,
+    modifier: Modifier = Modifier,
+    cellHeight: Dp = 36.dp,
+    yearOptions: List<Int> = emptyList(),
+    onJumpMonth: ((Int, Int) -> Unit)? = null
+) {
+    var pickerOpen by remember { mutableStateOf(false) }
+    val cells = remember(calYear, calMonth) { Timeline.calendarCells(calYear, calMonth) }
+    val weeks = remember(cells, calYear, calMonth) { Timeline.calendarWeeks(cells, calYear, calMonth) }
+    val shape = RoundedCornerShape(18.dp)
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                CalendarMonthArrow("◀") { onStepMonth(-1) }
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    if (onJumpMonth != null && yearOptions.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.clickable { pickerOpen = true }
+                        ) {
+                            Text(
+                                "${calYear}년 ${calMonth}월 ▾",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                        DropdownMenu(expanded = pickerOpen, onDismissRequest = { pickerOpen = false }) {
+                            Column(
+                                modifier = Modifier
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    .width(280.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text("연도", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    yearOptions.forEach { y ->
+                                        FilterChip(
+                                            selected = calYear == y,
+                                            onClick = { pickerOpen = false; onJumpMonth(y, calMonth) },
+                                            label = { Text("${y}년", fontSize = 12.sp, maxLines = 1) }
+                                        )
+                                    }
+                                }
+                                Text("월", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    (1..12).chunked(4).forEach { row ->
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            row.forEach { m ->
+                                                val sel = calMonth == m
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(34.dp)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
+                                                        .clickable { pickerOpen = false; onJumpMonth(calYear, m) },
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        "${m}월",
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            "${calYear}년 ${calMonth}월",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                    }
+                }
+                CalendarMonthArrow("▶") { onStepMonth(1) }
+            }
+            Row(modifier = Modifier.fillMaxWidth().padding(top = 2.dp)) {
+                listOf("일", "월", "화", "수", "목", "금", "토").forEachIndexed { i, d ->
+                    Text(
+                        d,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = when (i) {
+                            0 -> MaterialTheme.colorScheme.error
+                            6 -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                weeks.forEach { week ->
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        week.forEach { date ->
+                            val key = date.toString()
+                            val count = counts[key] ?: 0
+                            val inMonth = date.year == calYear && date.monthValue == calMonth
+                            val selected = selectedDateKey == key && inMonth
+                            val cellShape = RoundedCornerShape(8.dp)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = cellHeight)
+                                    .padding(0.5.dp)
+                                    .clip(cellShape)
+                                    .background(
+                                        when {
+                                            selected -> MaterialTheme.colorScheme.primary
+                                            count > 0 && inMonth -> MaterialTheme.colorScheme.primaryContainer
+                                            else -> Color.Transparent
+                                        }
+                                    )
+                                    .then(
+                                        if (!selected && count > 0 && inMonth)
+                                            Modifier.border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.30f), cellShape)
+                                        else Modifier
+                                    )
+                                    .clickable {
+                                        when {
+                                            !inMonth -> onJumpMonth?.invoke(date.year, date.monthValue)
+                                            count > 0 -> onSelectDate(if (selected) null else key)
+                                            selected -> onSelectDate(null)
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        "${date.dayOfMonth}",
+                                        fontSize = 12.sp,
+                                        lineHeight = 14.sp,
+                                        fontWeight = if (count > 0 && inMonth) FontWeight.ExtraBold else FontWeight.Normal,
+                                        color = when {
+                                            selected -> MaterialTheme.colorScheme.onPrimary
+                                            !inMonth -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                            date.dayOfWeek == DayOfWeek.SUNDAY -> MaterialTheme.colorScheme.error
+                                            else -> MaterialTheme.colorScheme.onSurface
+                                        },
+                                        maxLines = 1
+                                    )
+                                    if (count > 0 && inMonth) {
+                                        Text(
+                                            "● $count",
+                                            fontSize = 9.sp,
+                                            lineHeight = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    } else {
+                                        Text(" ", fontSize = 9.sp, lineHeight = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (selectedDateKey != null) {
+                val label = remember(selectedDateKey) { Timeline.dateTitleFromKey(selectedDateKey) }
+                val cnt = counts[selectedDateKey] ?: 0
+                Spacer(Modifier.height(4.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "📅 $label · ${cnt}장",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.clickable { onSelectDate(null) }
+                        ) {
+                            Text(
+                                "전체 보기 ✕",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1138,6 +1543,15 @@ private fun MemoryTabContent(
     keptCount: Int,
     deleteCount: Int,
     deleteBytes: Long,
+    photoOnly: Boolean,
+    selectedTab: HomeTab,
+    onSelectTab: (HomeTab) -> Unit,
+    calYear: Int,
+    calMonth: Int,
+    dayCounts: Map<String, Int>,
+    selectedDateKey: String?,
+    onStepMonth: (Long) -> Unit,
+    onSelectDate: (String?) -> Unit,
     onOpenCompare: (Long, Long) -> Unit,
     onOpenSwipe: () -> Unit,
     onOpenPick: (Int) -> Unit,
@@ -1148,7 +1562,14 @@ private fun MemoryTabContent(
         Phase.ANALYZING -> "${yearTotal}장 · 분석 중 ${state.progressDone}/${state.progressTotal}"
         Phase.NEEDS_SCAN -> "${yearTotal}장 · 분석 전"
     }
-    val sections = remember(state.groups, state.groupBasis) { buildMemorySections(state.groups, state.groupBasis) }
+    // 달력에서 고른 날짜가 있으면 그 날 사진이 든 묶음만 보여 준다
+    val sections = remember(state.groups, state.groupBasis, selectedDateKey) {
+        val groups = if (selectedDateKey == null) state.groups else state.groups.mapNotNull { g ->
+            val ps = g.photos.filter { Timeline.dateKeyOf(it.photo.dateTakenMs) == selectedDateKey }
+            if (ps.isEmpty()) null else PhotoGroupUi(ps, g.bestSharp)
+        }
+        buildMemorySections(groups, state.groupBasis)
+    }
     val columns = state.viewSize.columns
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
 
@@ -1157,18 +1578,34 @@ private fun MemoryTabContent(
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item(key = "dashboard") {
-            CompactDashboardBar(
-                yearFilter = state.yearFilter,
-                years = years,
-                yearCounts = yearCounts,
-                totalCount = yearTotal,
-                statText = statText,
-                excludedCount = excludedCount,
-                onSelectYear = viewModel::setYearFilter,
-                onOpenPick = onOpenPick,
-                onOpenFolderExclude = onOpenFolderExclude
-            )
+        // 📷 사진만 보기: 탭·대시보드·달력·요약·도구를 모두 접어 사진만 화면 가득 보여 준다
+        if (!photoOnly) {
+            item(key = "tabs") {
+                HomeTabSwitcher(selected = selectedTab, onSelect = onSelectTab)
+            }
+            item(key = "dashboard") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CompactDashboardBar(
+                        yearFilter = state.yearFilter,
+                        years = years,
+                        yearCounts = yearCounts,
+                        totalCount = yearTotal,
+                        statText = statText,
+                        excludedCount = excludedCount,
+                        onSelectYear = viewModel::setYearFilter,
+                        onOpenPick = onOpenPick,
+                        onOpenFolderExclude = onOpenFolderExclude
+                    )
+                    CalendarCard(
+                        calYear = calYear,
+                        calMonth = calMonth,
+                        counts = dayCounts,
+                        selectedDateKey = selectedDateKey,
+                        onStepMonth = onStepMonth,
+                        onSelectDate = onSelectDate
+                    )
+                }
+            }
         }
 
         if (state.phase == Phase.NEEDS_SCAN) {
@@ -1184,80 +1621,94 @@ private fun MemoryTabContent(
         }
 
         if (state.phase == Phase.RESULT) {
-            item(key = "summary") {
-                SummaryCard(
-                    state = state,
-                    multiCount = multiCount,
-                    singleCount = singleCount,
-                    keptCount = keptCount,
-                    deleteCount = deleteCount,
-                    deleteBytes = deleteBytes
-                )
-            }
-
-            item(key = "toolbar") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        ViewSizeToggle(
-                            selected = state.viewSize,
-                            onSelect = viewModel::setViewSize,
-                            modifier = Modifier.weight(1f)
-                        )
-                        ActionPill(
-                            text = if (settingsOpen) "⚙ 닫기" else "⚙ 설정",
-                            modifier = Modifier.width(82.dp),
-                            onClick = { settingsOpen = !settingsOpen }
-                        )
-                    }
-                    ActionPill(
-                        text = "🃏 큰 사진으로 하나씩 보며 고르기",
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = onOpenSwipe
+            if (!photoOnly) {
+                item(key = "summary") {
+                    SummaryCard(
+                        state = state,
+                        multiCount = multiCount,
+                        singleCount = singleCount,
+                        keptCount = keptCount,
+                        deleteCount = deleteCount,
+                        deleteBytes = deleteBytes
                     )
-                    if (settingsOpen) {
-                        ControlsCard(state, viewModel)
-                        Card(
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                }
+
+                item(key = "toolbar") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ViewSizeToggle(
+                                selected = state.viewSize,
+                                onSelect = viewModel::setViewSize,
+                                modifier = Modifier.weight(1f)
+                            )
+                            ActionPill(
+                                text = if (settingsOpen) "⚙ 닫기" else "⚙ 설정",
+                                modifier = Modifier.width(82.dp),
+                                onClick = { settingsOpen = !settingsOpen }
+                            )
+                        }
+                        ActionPill(
+                            text = "🃏 큰 사진으로 하나씩 보며 고르기",
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = onOpenSwipe
+                        )
+                        if (settingsOpen) {
+                            ControlsCard(state, viewModel)
+                            Card(
+                                shape = RoundedCornerShape(18.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                             ) {
-                                Text(
-                                    "비슷한 사진 묶음 기준",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    GroupBasis.entries.forEach { b ->
-                                        FilterChip(
-                                            selected = state.groupBasis == b,
-                                            onClick = { viewModel.setGroupBasis(b) },
-                                            label = {
-                                                Text(
-                                                    "${b.icon} ${b.label}",
-                                                    fontSize = 12.sp,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            },
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                    Text(
+                                        "비슷한 사진 묶음 기준",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        GroupBasis.entries.forEach { b ->
+                                            FilterChip(
+                                                selected = state.groupBasis == b,
+                                                onClick = { viewModel.setGroupBasis(b) },
+                                                label = {
+                                                    Text(
+                                                        "${b.icon} ${b.label}",
+                                                        fontSize = 12.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                }
+            }
+
+            if (sections.isEmpty() && selectedDateKey != null) {
+                item(key = "memory-empty-date") {
+                    Text(
+                        "📅 ${Timeline.dateTitleFromKey(selectedDateKey)}에는 추천할 사진이 없어요. 달력의 '전체 보기 ✕'를 누르면 전체로 돌아가요.",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        lineHeight = 18.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 12.dp)
+                    )
                 }
             }
 
@@ -1777,23 +2228,34 @@ private fun MemoryPhotoTile(
 private fun TimelineScreen(
     state: UiState,
     viewModel: PhotoCleanerViewModel,
+    photos: List<GalleryPhoto>,
     years: List<Int>,
     yearCounts: Map<Int, Int>,
     yearTotal: Int,
     excludedCount: Int,
+    photoOnly: Boolean,
+    selectedTab: HomeTab,
+    onSelectTab: (HomeTab) -> Unit,
+    calYear: Int,
+    calMonth: Int,
+    dayCounts: Map<String, Int>,
+    selectedDateKey: String?,
+    onStepMonth: (Long) -> Unit,
+    onSelectDate: (String?) -> Unit,
     onOpenPreview: (Long) -> Unit,
     onOpenSwipe: () -> Unit,
     onOpenPick: (Int) -> Unit,
     onOpenFolderExclude: () -> Unit
 ) {
-    val built = remember(state.filteredPhotos) { Timeline.build(state.filteredPhotos) }
+    val built = remember(photos) { Timeline.build(photos) }
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
     val viewSize = state.viewSize
     val columns = viewSize.columns
 
-    // 그리드 0번=대시보드 바, 1번=도구 → 타임라인 항목 인덱스는 +2
-    val headerOffset = 2
+    // v1.3.1 통합 스크롤: 탭 · 대시보드/달력 · 도구 · 월 칩이 모두 그리드 안의 헤더라서
+    // 스크롤하면 사진과 함께 위로 말려 올라간다. 📷 사진만 보기면 헤더를 아예 넣지 않는다.
+    val headerOffset = if (photoOnly) 0 else 3 + if (built.months.isNotEmpty()) 1 else 0
     var activeMonth by remember { mutableStateOf("") }
 
     LaunchedEffect(built) {
@@ -1801,7 +2263,7 @@ private fun TimelineScreen(
             activeMonth = built.months.first().monthKey
         }
     }
-    LaunchedEffect(gridState, built) {
+    LaunchedEffect(gridState, built, headerOffset) {
         snapshotFlow { gridState.firstVisibleItemIndex }.collect { idx ->
             val entryIdx = idx - headerOffset
             val key = when {
@@ -1811,10 +2273,16 @@ private fun TimelineScreen(
             if (key != null && key != Timeline.UNKNOWN_KEY) activeMonth = key
         }
     }
+    // '사진만 보기'를 다시 펼치면 맨 위(대시보드·달력)를 바로 보여 준다
+    var wasPhotoOnly by remember { mutableStateOf(photoOnly) }
+    LaunchedEffect(photoOnly) {
+        if (wasPhotoOnly && !photoOnly) scope.launch { gridState.animateScrollToItem(0) }
+        wasPhotoOnly = photoOnly
+    }
 
-    val totalBytes = remember(state.filteredPhotos) { state.filteredPhotos.sumOf { it.sizeBytes } }
-    val selectedInTimeline = remember(state.filteredPhotos, state.timelineSelectedIds, state.favoriteIds) {
-        state.filteredPhotos.filter { it.id in state.timelineSelectedIds && it.id !in state.favoriteIds }
+    val totalBytes = remember(photos) { photos.sumOf { it.sizeBytes } }
+    val selectedInTimeline = remember(photos, state.timelineSelectedIds, state.favoriteIds) {
+        photos.filter { it.id in state.timelineSelectedIds && it.id !in state.favoriteIds }
     }
     val selectedBytes = remember(selectedInTimeline) { selectedInTimeline.sumOf { it.sizeBytes } }
     val hasSelection = selectedInTimeline.isNotEmpty()
@@ -1824,69 +2292,20 @@ private fun TimelineScreen(
     val statText = if (hasSelection) "선택 ${selectedInTimeline.size}장 · ${formatBytes(selectedBytes)} (${pct}%)"
     else "${yearTotal}장 · ✓로 정리 선택"
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        // 월별 빠른 점프 바
-        if (built.months.isNotEmpty()) {
-            LazyRow(
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(built.months, key = { it.monthKey }) { m ->
-                    FilterChip(
-                        selected = activeMonth == m.monthKey,
-                        onClick = {
-                            activeMonth = m.monthKey
-                            scope.launch { gridState.animateScrollToItem(m.firstIndex + headerOffset) }
-                        },
-                        label = {
-                            Text(
-                                "${m.label} · ${m.count}장",
-                                fontSize = 12.sp,
-                                maxLines = 1
-                            )
-                        }
-                    )
-                }
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns),
+        state = gridState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = hPad, end = hPad, top = 2.dp, bottom = 24.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (columns == 3) 5.dp else 8.dp),
+        verticalArrangement = Arrangement.spacedBy(gap)
+    ) {
+        if (!photoOnly) {
+            item(key = "timeline-tabs", span = { GridItemSpan(maxLineSpan) }) {
+                HomeTabSwitcher(selected = selectedTab, onSelect = onSelectTab)
             }
-            Spacer(Modifier.height(4.dp))
-        }
-
-        if (state.filteredPhotos.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("🕒", fontSize = 34.sp)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        if (state.loadingGallery) "갤러리 불러오는 중…" else "표시할 사진이 없어요",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "앨범·연도·제외 폴더 설정을 바꾸면 다른 사진도 볼 수 있어요.",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(columns),
-                state = gridState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = hPad, end = hPad, top = 2.dp, bottom = 24.dp),
-                horizontalArrangement = Arrangement.spacedBy(if (columns == 3) 5.dp else 8.dp),
-                verticalArrangement = Arrangement.spacedBy(gap)
-            ) {
-                item(key = "timeline-dashboard", span = { GridItemSpan(maxLineSpan) }) {
+            item(key = "timeline-dashboard", span = { GridItemSpan(maxLineSpan) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     CompactDashboardBar(
                         yearFilter = state.yearFilter,
                         years = years,
@@ -1896,54 +2315,116 @@ private fun TimelineScreen(
                         excludedCount = excludedCount,
                         onSelectYear = viewModel::setYearFilter,
                         onOpenPick = onOpenPick,
-                        onOpenFolderExclude = onOpenFolderExclude,
-                        modifier = Modifier.padding(vertical = 4.dp)
+                        onOpenFolderExclude = onOpenFolderExclude
+                    )
+                    CalendarCard(
+                        calYear = calYear,
+                        calMonth = calMonth,
+                        counts = dayCounts,
+                        selectedDateKey = selectedDateKey,
+                        onStepMonth = onStepMonth,
+                        onSelectDate = onSelectDate
                     )
                 }
-                item(key = "timeline-tools", span = { GridItemSpan(maxLineSpan) }) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        ViewSizeToggle(selected = viewSize, onSelect = viewModel::setViewSize)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            ActionPill("🃏 큰 사진으로 하나씩", Modifier.weight(1f), onClick = onOpenSwipe)
+            }
+            item(key = "timeline-tools", span = { GridItemSpan(maxLineSpan) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ViewSizeToggle(selected = viewSize, onSelect = viewModel::setViewSize)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ActionPill("🃏 큰 사진으로 하나씩", Modifier.weight(1f), onClick = onOpenSwipe)
+                    }
+                    Text(
+                        if (columns == 1) "사진을 누르면 크게 보기 · 왼쪽 위 ☆ 즐겨찾기 · 오른쪽 위 ✓ 정리 대상"
+                        else "왼쪽 위 ☆ = ⭐ 즐겨찾기 · 오른쪽 위 ✓ = 정리 대상 · 사진을 누르면 크게 보기",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        lineHeight = 15.sp
+                    )
+                }
+            }
+            if (built.months.isNotEmpty()) {
+                item(key = "timeline-months", span = { GridItemSpan(maxLineSpan) }) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(built.months, key = { it.monthKey }) { m ->
+                            FilterChip(
+                                selected = activeMonth == m.monthKey,
+                                onClick = {
+                                    activeMonth = m.monthKey
+                                    scope.launch { gridState.animateScrollToItem(m.firstIndex + headerOffset) }
+                                },
+                                label = {
+                                    Text(
+                                        "${m.label} · ${m.count}장",
+                                        fontSize = 12.sp,
+                                        maxLines = 1
+                                    )
+                                }
+                            )
                         }
-                        Text(
-                            if (columns == 1) "사진을 누르면 크게 보기 · 왼쪽 위 ☆ 즐겨찾기 · 오른쪽 위 ✓ 정리 대상"
-                            else "왼쪽 위 ☆ = ⭐ 즐겨찾기 · 오른쪽 위 ✓ = 정리 대상 · 사진을 누르면 크게 보기",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            lineHeight = 15.sp
-                        )
-                        Spacer(Modifier.height(2.dp))
                     }
                 }
-                built.entries.forEachIndexed { _, entry ->
-                    when (entry) {
-                        is Timeline.Entry.Header -> item(
-                            key = "h-${entry.dateKey}",
-                            span = { GridItemSpan(maxLineSpan) }
-                        ) {
-                            TimelineDayHeader(
-                                header = entry,
-                                selectedIds = state.timelineSelectedIds,
-                                favoriteIds = state.favoriteIds,
-                                onToggleDay = { viewModel.toggleDaySelection(entry.photoIds) }
-                            )
-                        }
+            }
+        }
 
-                        is Timeline.Entry.Photo -> item(key = "p-${entry.photo.id}") {
-                            TimelinePhotoCell(
-                                photo = entry.photo,
-                                selected = entry.photo.id in state.timelineSelectedIds && entry.photo.id !in state.favoriteIds,
-                                favorite = entry.photo.id in state.favoriteIds,
-                                viewSize = viewSize,
-                                onToggleSelect = { viewModel.toggleTimelineSelection(entry.photo.id) },
-                                onToggleFavorite = { viewModel.toggleFavorite(entry.photo.id) },
-                                onOpen = { onOpenPreview(entry.photo.id) }
-                            )
-                        }
+        if (photos.isEmpty()) {
+            item(key = "timeline-empty", span = { GridItemSpan(maxLineSpan) }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text("🕒", fontSize = 34.sp)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        if (state.loadingGallery) "갤러리 불러오는 중…"
+                        else if (selectedDateKey != null) "${Timeline.dateTitleFromKey(selectedDateKey)}에는 사진이 없어요"
+                        else "표시할 사진이 없어요",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        if (selectedDateKey != null) "달력 아래 '전체 보기 ✕'를 누르면 전체 사진으로 돌아가요."
+                        else "앨범·연도·제외 폴더 설정을 바꾸면 다른 사진도 볼 수 있어요.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        } else {
+            built.entries.forEach { entry ->
+                when (entry) {
+                    is Timeline.Entry.Header -> item(
+                        key = "h-${entry.dateKey}",
+                        span = { GridItemSpan(maxLineSpan) }
+                    ) {
+                        TimelineDayHeader(
+                            header = entry,
+                            selectedIds = state.timelineSelectedIds,
+                            favoriteIds = state.favoriteIds,
+                            onToggleDay = { viewModel.toggleDaySelection(entry.photoIds) }
+                        )
+                    }
+
+                    is Timeline.Entry.Photo -> item(key = "p-${entry.photo.id}") {
+                        TimelinePhotoCell(
+                            photo = entry.photo,
+                            selected = entry.photo.id in state.timelineSelectedIds && entry.photo.id !in state.favoriteIds,
+                            favorite = entry.photo.id in state.favoriteIds,
+                            viewSize = viewSize,
+                            onToggleSelect = { viewModel.toggleTimelineSelection(entry.photo.id) },
+                            onToggleFavorite = { viewModel.toggleFavorite(entry.photo.id) },
+                            onOpen = { onOpenPreview(entry.photo.id) }
+                        )
                     }
                 }
             }
@@ -2194,380 +2675,211 @@ private fun TimelinePhotoCell(
 
 // ── 📅 달력 탭 (월간 달력 + 날짜 탭 → 그 날 사진 큰 그리드) ──────────────────
 
-private fun latestDayInMonth(byDate: Map<String, List<GalleryPhoto>>, year: Int, month: Int): String? {
-    val prefix = String.format(Locale.US, "%04d-%02d-", year, month)
-    return byDate.keys.filter { it.startsWith(prefix) }.maxOrNull()
-}
-
 @Composable
 private fun CalendarTabScreen(
     state: UiState,
     viewModel: PhotoCleanerViewModel,
     excludedCount: Int,
+    photoOnly: Boolean,
+    selectedTab: HomeTab,
+    onSelectTab: (HomeTab) -> Unit,
+    calYear: Int,
+    calMonth: Int,
+    dayCounts: Map<String, Int>,
+    selectedDateKey: String?,
+    onStepMonth: (Long) -> Unit,
+    onSelectDate: (String?) -> Unit,
+    onJumpMonth: (Int, Int) -> Unit,
+    yearOptions: List<Int>,
     onOpenPreview: (List<GalleryPhoto>, Long) -> Unit,
     onOpenPick: (Int) -> Unit,
     onOpenFolderExclude: () -> Unit
 ) {
     val photos = state.filteredPhotos
-    val counts = remember(photos) { Timeline.dayCounts(photos) }
     val byDate = remember(photos) {
         photos.filter { it.dateTakenMs > 0L }.groupBy { Timeline.dateKeyOf(it.dateTakenMs) }
     }
-    val latestDate = remember(photos) {
-        photos.maxByOrNull { it.dateTakenMs }?.let { p ->
-            runCatching { LocalDate.parse(Timeline.dateKeyOf(p.dateTakenMs)) }.getOrNull()
-        } ?: LocalDate.now()
-    }
-    var calYear by rememberSaveable { mutableIntStateOf(latestDate.year) }
-    var calMonth by rememberSaveable { mutableIntStateOf(latestDate.monthValue) }
-    var selectedKey by rememberSaveable { mutableStateOf<String?>(null) }
-    var initialized by rememberSaveable { mutableStateOf(false) }
-    var showPicker by remember { mutableStateOf(false) }
-
-    // 처음 열 때는 사진이 있는 가장 최근 날짜로 이동
-    LaunchedEffect(photos.isNotEmpty()) {
-        if (!initialized && photos.isNotEmpty()) {
-            calYear = latestDate.year
-            calMonth = latestDate.monthValue
-            selectedKey = latestDayInMonth(byDate, calYear, calMonth) ?: latestDate.toString()
-            initialized = true
-        }
-    }
-    // 표시 중인 달이 바뀌면 그 달에서 사진이 있는 가장 최근 날짜를 자동 선택
-    LaunchedEffect(calYear, calMonth, byDate) {
-        val prefix = String.format(Locale.US, "%04d-%02d-", calYear, calMonth)
-        val cur = selectedKey
-        if (cur == null || !cur.startsWith(prefix)) {
-            selectedKey = latestDayInMonth(byDate, calYear, calMonth)
-        }
-    }
-
-    val cells = remember(calYear, calMonth) { Timeline.calendarCells(calYear, calMonth) }
-    val dayPhotos = remember(selectedKey, byDate) {
-        selectedKey?.let { byDate[it] }?.sortedWith(compareByDescending<GalleryPhoto> { it.dateTakenMs }.thenByDescending { it.id })
+    val dayPhotos = remember(selectedDateKey, byDate) {
+        selectedDateKey?.let { byDate[it] }
+            ?.sortedWith(compareByDescending<GalleryPhoto> { it.dateTakenMs }.thenByDescending { it.id })
             ?: emptyList()
     }
-    val yearOptions = remember(state.allPhotos, calYear) {
-        (state.allPhotos.map { YearAlbumExporter.yearOf(it.dateTakenMs) } + calYear)
-            .filter { it > 0 }.distinct().sortedDescending()
+    val monthPhotos = remember(photos, calYear, calMonth) {
+        Timeline.photosInMonth(photos, calYear, calMonth)
+            .sortedWith(compareByDescending<GalleryPhoto> { it.dateTakenMs }.thenByDescending { it.id })
+    }
+    val shown = if (selectedDateKey != null) dayPhotos else monthPhotos
+    val columns = state.viewSize.columns
+    val gridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+    val hPad = if (columns == 1) 12.dp else if (columns == 2) 10.dp else 6.dp
+    val gap = if (columns == 1) 12.dp else if (columns == 2) 8.dp else 5.dp
+
+    var wasPhotoOnly by remember { mutableStateOf(photoOnly) }
+    LaunchedEffect(photoOnly) {
+        if (wasPhotoOnly && !photoOnly) scope.launch { gridState.animateScrollToItem(0) }
+        wasPhotoOnly = photoOnly
     }
 
-    fun stepMonth(delta: Long) {
-        val ym = YearMonth.of(calYear, calMonth).plusMonths(delta)
-        calYear = ym.year
-        calMonth = ym.monthValue
+    val selectable = remember(shown, state.favoriteIds) { shown.filter { it.id !in state.favoriteIds } }
+    val allSel = selectable.isNotEmpty() && selectable.all { it.id in state.timelineSelectedIds }
+    val heading = if (selectedDateKey != null) {
+        "${Timeline.dateTitleFromKey(selectedDateKey)} · ${shown.size}장"
+    } else {
+        "${calYear}년 ${calMonth}월 · ${shown.size}장"
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        // ◀ 2024년 12월 ▾ ▶
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = { stepMonth(-1) }) {
-                Text("◀", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns),
+        state = gridState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = hPad, end = hPad, top = 2.dp, bottom = 24.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (columns == 3) 5.dp else 8.dp),
+        verticalArrangement = Arrangement.spacedBy(gap)
+    ) {
+        if (!photoOnly) {
+            item(key = "cal-tabs", span = { GridItemSpan(maxLineSpan) }) {
+                HomeTabSwitcher(selected = selectedTab, onSelect = onSelectTab)
             }
-            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.clickable { showPicker = true }
-                ) {
-                    Text(
-                        "${calYear}년 ${calMonth}월 ▾",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+            item(key = "cal-card", span = { GridItemSpan(maxLineSpan) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CalendarCard(
+                        calYear = calYear,
+                        calMonth = calMonth,
+                        counts = dayCounts,
+                        selectedDateKey = selectedDateKey,
+                        onStepMonth = onStepMonth,
+                        onSelectDate = onSelectDate,
+                        cellHeight = 42.dp,
+                        yearOptions = yearOptions,
+                        onJumpMonth = onJumpMonth
                     )
-                }
-                DropdownMenu(expanded = showPicker, onDismissRequest = { showPicker = false }) {
-                    Column(
-                        modifier = Modifier
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                            .width(280.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text("연도", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            yearOptions.forEach { y ->
-                                FilterChip(
-                                    selected = calYear == y,
-                                    onClick = { calYear = y; showPicker = false },
-                                    label = { Text("${y}년", fontSize = 12.sp, maxLines = 1) }
-                                )
-                            }
-                        }
-                        Text("월", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            (1..12).chunked(4).forEach { row ->
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    row.forEach { m ->
-                                        val sel = calMonth == m
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .height(34.dp)
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(
-                                                    if (sel) MaterialTheme.colorScheme.primary
-                                                    else MaterialTheme.colorScheme.surfaceVariant
-                                                )
-                                                .clickable { calMonth = m; showPicker = false },
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                "${m}월",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                                                maxLines = 1
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            IconButton(onClick = { stepMonth(1) }) {
-                Text("▶", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-            }
-        }
-
-        // 🚫 폴더 제외 · 📚 500장 앨범 빠른 칩
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = if (excludedCount > 0) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surface,
-                border = if (excludedCount > 0) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier.clickable(onClick = onOpenFolderExclude)
-            ) {
-                Text(
-                    if (excludedCount > 0) "🚫 제외 ${excludedCount}개" else "🚫 폴더 제외",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (excludedCount > 0) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                )
-            }
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.secondary,
-                modifier = Modifier.clickable { onOpenPick(calYear) }
-            ) {
-                Text(
-                    "📚 ${calYear}년 500장 앨범",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = MaterialTheme.colorScheme.onSecondary,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                )
-            }
-            Spacer(Modifier.weight(1f))
-            Text(
-                state.let { if (it.yearFilter != null) "필터 ${it.yearFilter}년" else "" },
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-
-        // 요일 머리글
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp)
-        ) {
-            listOf("일", "월", "화", "수", "목", "금", "토").forEachIndexed { i, d ->
-                Text(
-                    d,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = when (i) {
-                        0 -> MaterialTheme.colorScheme.error
-                        6 -> MaterialTheme.colorScheme.primary
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-
-        // 월간 달력 42칸
-        Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            cells.chunked(7).forEach { week ->
-                Row(Modifier.fillMaxWidth()) {
-                    week.forEach { date ->
-                        val key = date.toString()
-                        val count = counts[key] ?: 0
-                        val inMonth = date.year == calYear && date.monthValue == calMonth
-                        val selected = selectedKey == key && inMonth
-                        val cellShape = RoundedCornerShape(10.dp)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(42.dp)
-                                .padding(1.dp)
-                                .clip(cellShape)
-                                .background(
-                                    when {
-                                        selected -> MaterialTheme.colorScheme.primary
-                                        count > 0 && inMonth -> MaterialTheme.colorScheme.primaryContainer
-                                        else -> Color.Transparent
-                                    }
-                                )
-                                .then(
-                                    if (selected) Modifier
-                                    else if (count > 0 && inMonth) Modifier.border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), cellShape)
-                                    else Modifier
-                                )
-                                .clickable {
-                                    if (inMonth) {
-                                        if (count > 0) selectedKey = key
-                                    } else {
-                                        calYear = date.year
-                                        calMonth = date.monthValue
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    "${date.dayOfMonth}",
-                                    fontSize = 12.sp,
-                                    fontWeight = if (count > 0 && inMonth) FontWeight.ExtraBold else FontWeight.Normal,
-                                    color = when {
-                                        selected -> MaterialTheme.colorScheme.onPrimary
-                                        !inMonth -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                                        date.dayOfWeek == DayOfWeek.SUNDAY -> MaterialTheme.colorScheme.error
-                                        else -> MaterialTheme.colorScheme.onSurface
-                                    }
-                                )
-                                if (count > 0 && inMonth) {
-                                    Text(
-                                        "● $count",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
-                                        maxLines = 1
-                                    )
-                                } else {
-                                    Text(" ", fontSize = 9.sp)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 선택한 날짜의 사진 — 바로 아래에 큰 그리드로 펼침
-        val dayKey = selectedKey
-        if (dayKey == null || dayPhotos.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(20.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    if (photos.isEmpty()) "표시할 사진이 없어요"
-                    else "사진이 있는 날짜를 누르면\n그 날의 사진이 여기에 펼쳐져요",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    lineHeight = 19.sp
-                )
-            }
-        } else {
-            val dayTitle = remember(dayKey) { Timeline.dateTitleOf(dayPhotos.first().dateTakenMs) }
-            val selectable = remember(dayPhotos, state.favoriteIds) {
-                dayPhotos.filter { it.id !in state.favoriteIds }
-            }
-            val allSel = selectable.isNotEmpty() && selectable.all { it.id in state.timelineSelectedIds }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "$dayTitle · ${dayPhotos.size}장",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = MaterialTheme.colorScheme.onBackground,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(Modifier.width(8.dp))
-                if (selectable.isNotEmpty()) {
-                    val chipShape = RoundedCornerShape(999.dp)
                     Row(
-                        modifier = Modifier
-                            .clip(chipShape)
-                            .background(if (allSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
-                            .then(if (allSel) Modifier else Modifier.border(1.dp, MaterialTheme.colorScheme.outline, chipShape))
-                            .clickable { viewModel.toggleDaySelection(dayPhotos.map { it.id }) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (excludedCount > 0) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surface,
+                            border = if (excludedCount > 0) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier.clickable(onClick = onOpenFolderExclude)
+                        ) {
+                            Text(
+                                if (excludedCount > 0) "🚫 제외 ${excludedCount}개" else "🚫 폴더 제외",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (excludedCount > 0) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.clickable { onOpenPick(calYear) }
+                        ) {
+                            Text(
+                                "📚 ${calYear}년 500장 앨범",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onSecondary,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
                         Text(
-                            if (allSel) "✓ 이날 전체 해제" else "이날 전체 선택",
+                            state.yearFilter?.let { "필터 ${it}년" } ?: "",
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (allSel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            softWrap = false
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
                         )
                     }
                 }
             }
-            val columns = state.viewSize.columns
-            val hPad = if (columns == 1) 12.dp else if (columns == 2) 10.dp else 6.dp
-            val gap = if (columns == 1) 12.dp else if (columns == 2) 8.dp else 5.dp
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(columns),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(start = hPad, end = hPad, top = 2.dp, bottom = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(if (columns == 3) 5.dp else 8.dp),
-                verticalArrangement = Arrangement.spacedBy(gap)
-            ) {
-                gridItems(dayPhotos, key = { "cal-${it.id}" }) { photo ->
-                    TimelinePhotoCell(
-                        photo = photo,
-                        selected = photo.id in state.timelineSelectedIds && photo.id !in state.favoriteIds,
-                        favorite = photo.id in state.favoriteIds,
-                        viewSize = state.viewSize,
-                        onToggleSelect = { viewModel.toggleTimelineSelection(photo.id) },
-                        onToggleFavorite = { viewModel.toggleFavorite(photo.id) },
-                        onOpen = { onOpenPreview(dayPhotos, photo.id) }
+            item(key = "cal-day-header", span = { GridItemSpan(maxLineSpan) }) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        heading,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    if (selectable.isNotEmpty()) {
+                        val chipShape = RoundedCornerShape(999.dp)
+                        Row(
+                            modifier = Modifier
+                                .clip(chipShape)
+                                .background(if (allSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
+                                .then(if (allSel) Modifier else Modifier.border(1.dp, MaterialTheme.colorScheme.outline, chipShape))
+                                .clickable { viewModel.toggleDaySelection(shown.map { it.id }) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                when {
+                                    allSel && selectedDateKey != null -> "✓ 이날 전체 해제"
+                                    allSel -> "✓ 이 달 전체 해제"
+                                    selectedDateKey != null -> "이날 전체 선택"
+                                    else -> "이 달 전체 선택"
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (allSel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (shown.isEmpty()) {
+            item(key = "cal-empty", span = { GridItemSpan(maxLineSpan) }) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        when {
+                            state.loadingGallery -> "갤러리 불러오는 중…"
+                            photos.isEmpty() -> "표시할 사진이 없어요"
+                            selectedDateKey != null -> "${Timeline.dateTitleFromKey(selectedDateKey)}에는 사진이 없어요"
+                            else -> "${calYear}년 ${calMonth}월에는 사진이 없어요.\n사진이 있는 달로 이동하거나 날짜를 눌러 보세요"
+                        },
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 19.sp
                     )
                 }
+            }
+        } else {
+            gridItems(shown, key = { "cal-${it.id}" }) { photo ->
+                TimelinePhotoCell(
+                    photo = photo,
+                    selected = photo.id in state.timelineSelectedIds && photo.id !in state.favoriteIds,
+                    favorite = photo.id in state.favoriteIds,
+                    viewSize = state.viewSize,
+                    onToggleSelect = { viewModel.toggleTimelineSelection(photo.id) },
+                    onToggleFavorite = { viewModel.toggleFavorite(photo.id) },
+                    onOpen = { onOpenPreview(shown, photo.id) }
+                )
             }
         }
     }
@@ -2584,67 +2896,65 @@ private fun FavoritesScreen(
     yearCounts: Map<Int, Int>,
     yearTotal: Int,
     excludedCount: Int,
+    photoOnly: Boolean,
+    selectedTab: HomeTab,
+    onSelectTab: (HomeTab) -> Unit,
+    calYear: Int,
+    calMonth: Int,
+    dayCounts: Map<String, Int>,
+    selectedDateKey: String?,
+    onStepMonth: (Long) -> Unit,
+    onSelectDate: (String?) -> Unit,
     onOpenPreview: (Long) -> Unit,
     onOpenPick: (Int) -> Unit,
     onOpenFolderExclude: () -> Unit
 ) {
     val columns = state.viewSize.columns
-    Column(modifier = Modifier.fillMaxSize()) {
-        CompactDashboardBar(
-            yearFilter = state.yearFilter,
-            years = years,
-            yearCounts = yearCounts,
-            totalCount = yearTotal,
-            statText = "⭐ ${favorites.size}장 · 전체 ${yearTotal}장 중",
-            excludedCount = excludedCount,
-            onSelectYear = viewModel::setYearFilter,
-            onOpenPick = onOpenPick,
-            onOpenFolderExclude = onOpenFolderExclude,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
-        )
-        if (favorites.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("⭐", fontSize = 40.sp)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "아직 즐겨찾기한 사진이 없어요",
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 17.sp,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "추천·달력·타임라인에서 사진의 ☆를 누르면\n여기에 모이고, 정리 대상에서 자동으로 보호돼요.",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        lineHeight = 19.sp
-                    )
-                }
+    val gridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+    var wasPhotoOnly by remember { mutableStateOf(photoOnly) }
+    LaunchedEffect(photoOnly) {
+        if (wasPhotoOnly && !photoOnly) scope.launch { gridState.animateScrollToItem(0) }
+        wasPhotoOnly = photoOnly
+    }
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns),
+        state = gridState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = if (columns == 1) 14.dp else if (columns == 2) 10.dp else 6.dp,
+            end = if (columns == 1) 14.dp else if (columns == 2) 10.dp else 6.dp,
+            top = 4.dp,
+            bottom = 24.dp
+        ),
+        horizontalArrangement = Arrangement.spacedBy(if (columns == 3) 5.dp else 8.dp),
+        verticalArrangement = Arrangement.spacedBy(if (columns == 1) 12.dp else 8.dp)
+    ) {
+        if (!photoOnly) {
+            item(key = "fav-tabs", span = { GridItemSpan(maxLineSpan) }) {
+                HomeTabSwitcher(selected = selectedTab, onSelect = onSelectTab)
             }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(columns),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(
-                    start = if (columns == 1) 14.dp else if (columns == 2) 10.dp else 6.dp,
-                    end = if (columns == 1) 14.dp else if (columns == 2) 10.dp else 6.dp,
-                    top = 4.dp,
-                    bottom = 24.dp
-                ),
-                horizontalArrangement = Arrangement.spacedBy(if (columns == 3) 5.dp else 8.dp),
-                verticalArrangement = Arrangement.spacedBy(if (columns == 1) 12.dp else 8.dp)
-            ) {
-                item(key = "fav-header", span = { GridItemSpan(maxLineSpan) }) {
+            item(key = "fav-header", span = { GridItemSpan(maxLineSpan) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CompactDashboardBar(
+                        yearFilter = state.yearFilter,
+                        years = years,
+                        yearCounts = yearCounts,
+                        totalCount = yearTotal,
+                        statText = "⭐ ${favorites.size}장 · 전체 ${yearTotal}장 중",
+                        excludedCount = excludedCount,
+                        onSelectYear = viewModel::setYearFilter,
+                        onOpenPick = onOpenPick,
+                        onOpenFolderExclude = onOpenFolderExclude
+                    )
+                    CalendarCard(
+                        calYear = calYear,
+                        calMonth = calMonth,
+                        counts = dayCounts,
+                        selectedDateKey = selectedDateKey,
+                        onStepMonth = onStepMonth,
+                        onSelectDate = onSelectDate
+                    )
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.surface,
@@ -2667,25 +2977,57 @@ private fun FavoritesScreen(
                         }
                     }
                 }
-                gridItems(
-                    items = favorites.chunked(columns),
-                    key = { row -> "fr-${row.first().id}" }
-                ) { row ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        row.forEach { photo ->
-                            FavoriteTile(
-                                photo = photo,
-                                columns = columns,
-                                onClick = { onOpenPreview(photo.id) },
-                                onToggleFavorite = { viewModel.toggleFavorite(photo.id) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+        if (favorites.isEmpty()) {
+            item(key = "fav-empty", span = { GridItemSpan(maxLineSpan) }) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("⭐", fontSize = 40.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            if (selectedDateKey != null) "이 날짜에는 즐겨찾기한 사진이 없어요"
+                            else "아직 즐겨찾기한 사진이 없어요",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 17.sp,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            if (selectedDateKey != null) "달력 아래 '전체 보기 ✕'를 누르면 전체 즐겨찾기로 돌아가요."
+                            else "추천·달력·타임라인에서 사진의 ☆를 누르면\n여기에 모이고, 정리 대상에서 자동으로 보호돼요.",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            lineHeight = 19.sp
+                        )
                     }
+                }
+            }
+        } else {
+            gridItems(
+                items = favorites.chunked(columns),
+                key = { row -> "fr-${row.first().id}" }
+            ) { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    row.forEach { photo ->
+                        FavoriteTile(
+                            photo = photo,
+                            columns = columns,
+                            onClick = { onOpenPreview(photo.id) },
+                            onToggleFavorite = { viewModel.toggleFavorite(photo.id) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }

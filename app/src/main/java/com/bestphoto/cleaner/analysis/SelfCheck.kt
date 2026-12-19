@@ -469,6 +469,43 @@ object SelfCheck {
             )
         }
 
+        // 19) 📅 v1.3.1 달력 날짜·월 필터와 달력 주 계산(메인 대시보드 달력)
+        run {
+            val zone = java.time.ZoneId.of("Asia/Seoul")
+            fun ms(y: Int, mo: Int, d: Int, h: Int): Long =
+                java.time.LocalDateTime.of(y, mo, d, h, 0).atZone(zone).toInstant().toEpochMilli()
+            fun gp(id: Long, t: Long) = GalleryPhoto(
+                id = id, uri = Uri.parse("content://test/$id"), displayName = "d$id.jpg",
+                dateTakenMs = t, dateModifiedMs = t, bucketId = "b", bucketName = "카메라",
+                width = 10, height = 10, sizeBytes = 1000L, mimeType = "image/jpeg"
+            )
+            val photos = listOf(
+                gp(1, ms(2026, 12, 18, 9)),
+                gp(2, ms(2026, 12, 18, 10)),
+                gp(3, ms(2026, 12, 1, 8)),
+                gp(4, ms(2026, 11, 20, 8)),
+                gp(5, 0L)
+            )
+            val day = Timeline.photosOnDate(photos, "2026-12-18", zone).map { it.id }
+            val none = Timeline.photosOnDate(photos, null, zone).size
+            val dec = Timeline.photosInMonth(photos, 2026, 12, zone).map { it.id }
+            val nov = Timeline.photosInMonth(photos, 2026, 11, zone).map { it.id }
+            val febWeeks = Timeline.calendarWeeks(Timeline.calendarCells(2026, 2), 2026, 2) // 2026-02-01 일요일 · 28일 → 4주
+            val decWeeks = Timeline.calendarWeeks(Timeline.calendarCells(2026, 12), 2026, 12)
+            val title = Timeline.dateTitleFromKey("2026-12-18")
+            val ok = day == listOf(1L, 2L) && none == 5 &&
+                dec == listOf(1L, 2L, 3L) && nov == listOf(4L) &&
+                febWeeks.size == 4 && decWeeks.size in 4..6 &&
+                title == "2026년 12월 18일 (금)" && Timeline.dateTitleFromKey(null) == Timeline.UNKNOWN_TITLE
+            results.add(
+                Result(
+                    "📅 달력 날짜·월 필터(v1.3.1)",
+                    ok,
+                    "12/18 → ${day.size}장 · 12월 → ${dec.size}장 · 11월 → ${nov.size}장 · 2월 주=${febWeeks.size} · 12월 주=${decWeeks.size} · 안내 '$title'"
+                )
+            )
+        }
+
         return results
     }
 

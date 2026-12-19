@@ -66,6 +66,36 @@ object Timeline {
     fun dateTitleOf(ms: Long, zone: ZoneId = ZoneId.systemDefault()): String =
         dateOf(ms, zone)?.let { title(it) } ?: UNKNOWN_TITLE
 
+    /** 날짜 키("2026-12-18") → "2026년 12월 18일 (금)" (달력 날짜 필터 안내용) */
+    fun dateTitleFromKey(key: String?): String =
+        key?.let { runCatching { LocalDate.parse(it).format(TITLE_FORMAT) }.getOrNull() } ?: UNKNOWN_TITLE
+
+    /** 달력 날짜 필터 — dateKey가 null이면 전체, 아니면 그 날 사진만 */
+    fun photosOnDate(
+        photos: List<GalleryPhoto>,
+        dateKey: String?,
+        zone: ZoneId = ZoneId.systemDefault()
+    ): List<GalleryPhoto> =
+        if (dateKey == null) photos else photos.filter { dateKeyOf(it.dateTakenMs, zone) == dateKey }
+
+    /** 달력 월 필터 — year년 month월 사진만 */
+    fun photosInMonth(
+        photos: List<GalleryPhoto>,
+        year: Int,
+        month: Int,
+        zone: ZoneId = ZoneId.systemDefault()
+    ): List<GalleryPhoto> {
+        val prefix = String.format(Locale.US, "%04d-%02d-", year, month)
+        return photos.filter { dateKeyOf(it.dateTakenMs, zone).startsWith(prefix) }
+    }
+
+    /** 달력 42칸 중 그 달의 날짜가 들어 있는 마지막 주까지의 주 목록 (4~6주) */
+    fun calendarWeeks(cells: List<LocalDate>, year: Int, month: Int): List<List<LocalDate>> {
+        val weeks = cells.chunked(7)
+        val lastIdx = weeks.indexOfLast { w -> w.any { it.year == year && it.monthValue == month } }
+        return if (lastIdx < 0) weeks else weeks.take(lastIdx + 1)
+    }
+
     /** 날짜 키("2026-12-18") → 사진 장수 (달력 점·장수 표시용) */
     fun dayCounts(photos: List<GalleryPhoto>, zone: ZoneId = ZoneId.systemDefault()): Map<String, Int> {
         val out = HashMap<String, Int>()
