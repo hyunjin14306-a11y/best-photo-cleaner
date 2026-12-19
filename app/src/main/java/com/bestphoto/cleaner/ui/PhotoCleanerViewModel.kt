@@ -21,11 +21,22 @@ import com.bestphoto.cleaner.data.CachedFeature
 import com.bestphoto.cleaner.data.FeatureCacheStore
 import com.bestphoto.cleaner.data.GalleryPhoto
 import com.bestphoto.cleaner.data.GalleryRepository
+import com.bestphoto.cleaner.data.Growth
+import com.bestphoto.cleaner.data.GrowthProfile
+import com.bestphoto.cleaner.data.GrowthProfileStore
 import com.bestphoto.cleaner.data.GroupBasis
 import com.bestphoto.cleaner.data.PersistedSession
+import com.bestphoto.cleaner.data.PhotoNote
+import com.bestphoto.cleaner.data.PhotoNotesStore
+import com.bestphoto.cleaner.data.SafeDeletePolicy
 import com.bestphoto.cleaner.data.Sensitivity
 import com.bestphoto.cleaner.data.SessionStore
 import com.bestphoto.cleaner.data.ShootMode
+import com.bestphoto.cleaner.data.SwipeAction
+import com.bestphoto.cleaner.data.SwipeOrigin
+import com.bestphoto.cleaner.data.SwipeUndoEntry
+import com.bestphoto.cleaner.data.SwipeUndoRules
+import com.bestphoto.cleaner.data.TimelineUnit
 import com.bestphoto.cleaner.data.ViewSize
 import com.bestphoto.cleaner.data.YearAlbumExporter
 import kotlinx.coroutines.CancellationException
@@ -92,8 +103,11 @@ enum class HomeTab(val label: String) {
 
 /** 시스템 삭제 확인창·레거시 권한 요청을 UI가 실행하도록 전달하는 계획 */
 sealed interface DeletePlan {
-    /** 시스템 삭제 확인 다이얼로그(API 30+ createDeleteRequest 또는 API 29 복구 권한) */
-    data class LaunchSystem(val sender: IntentSender, val count: Int) : DeletePlan
+    /**
+     * 시스템 삭제 확인 다이얼로그.
+     * v1.4.0: API 30+ 는 OS 30일 휴지통(createTrashRequest), 별도로 API 29 복구 권한은 trashed=false.
+     */
+    data class LaunchSystem(val sender: IntentSender, val count: Int, val trashed: Boolean = true) : DeletePlan
 
     /** Android 9 이하에서 직접 삭제 전 WRITE_EXTERNAL_STORAGE 런타임 권한 요청 */
     data class NeedWritePermission(val count: Int) : DeletePlan
@@ -156,7 +170,15 @@ data class UiState(
     /** 📚 연도 베스트 앨범 폴더 내보내기 상태 (다이얼로그 표시용) */
     val export: ExportState? = null,
     val showSelfCheck: Boolean = false,
-    val selfCheck: List<SelfCheck.Result> = emptyList()
+    val selfCheck: List<SelfCheck.Result> = emptyList(),
+    /** 👶 아기·가족 성장 프로필 (선택 입력 · 기기 로컬 저장) — v1.4.0 */
+    val growth: GrowthProfile = GrowthProfile(),
+    /** 💬 사진별 성장 메모·⭐ 중요 순간 (filesDir/photo_notes.json) — v1.4.0 */
+    val notes: Map<Long, PhotoNote> = emptyMap(),
+    /** 🕒 타임라인 묶기 단위 (일/월/연) — v1.4.0 */
+    val timelineUnit: TimelineUnit = TimelineUnit.DAY,
+    /** ↩ 스와이프 정리 모드 실행 취소 스택 — v1.4.0 */
+    val swipeUndo: List<SwipeUndoEntry> = emptyList()
 )
 
 class PhotoCleanerViewModel(application: Application) : AndroidViewModel(application) {
@@ -165,6 +187,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     private val analyzer = PhotoAnalyzer(application)
     private val featureStore = FeatureCacheStore(application)
     private val sessionStore = SessionStore(application)
+    private val growthStore = GrowthProfileStore(application)
+    private val notesStore = PhotoNotesStore(application)
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -193,11 +217,14 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     private enum class DeleteOrigin { MEMORY, TIMELINE }
     private var deleteChannel = DeleteChannel.NONE
     private var deleteOrigin = DeleteOrigin.MEMORY
+    private var deleteUsesTrash = false
     private var pendingSystemIds: List<Long> = emptyList()
     private val legacyQueue = ArrayDeque<Long>()
     private val legacyDeleted = ArrayList<Long>()
 
     init {
+        val profile = runCatching { growthStore.load() }.getOrDefault(GrowthProfile())
+        val notes = runCatching { notesStore.load() }.getOrDefault(emptyMap())
         val saved = runCatching { sessionStore.load() }.getOrNull()
         if (saved != null) {
             keptCustomized = saved.keptCustomized
@@ -217,8 +244,13 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 favoriteIds = favorites,
                 ungroupedIds = saved.ungroupedIds.toSet(),
                 groupBasis = GroupBasis.fromKey(saved.groupBasis),
-                viewSize = ViewSize.fromKey(saved.viewSize)
+                viewSize = ViewSize.fromKey(saved.viewSize),
+                timelineUnit = TimelineUnit.fromKey(saved.timelineUnit),
+                growth = profile,
+                notes = notes
             )
+        } else {
+            _state.value = UiState(growth = profile, notes = notes)
         }
         sessionReady = true
     }
@@ -310,7 +342,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             groupBasis = st.groupBasis.key,
             viewSize = st.viewSize.key,
             yearFilter = st.yearFilter ?: 0,
-            excludedBuckets = st.excludedBuckets.toList()
+            excludedBuckets = st.excludedBuckets.toList(),
+            timelineUnit = st.timelineUnit.key
         )
     }
 
@@ -387,7 +420,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     cachedCount = cached,
                     favoriteIds = favorites,
                     ungroupedIds = st.ungroupedIds.filterTo(HashSet()) { it in validIds },
-                    timelineSelectedIds = st.timelineSelectedIds.filterTo(HashSet()) { it in validIds && it !in favorites }
+                    timelineSelectedIds = st.timelineSelectedIds.filterTo(HashSet()) { it in validIds && it !in favorites },
+                    swipeUndo = emptyList()
                 )
             }
             onGalleryLoaded(filteredNow, cachedNow)
@@ -460,6 +494,59 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         if (_state.value.viewSize == size) return
         _state.update { it.copy(viewSize = size) }
         persistSession()
+    }
+
+    /** 🕒 타임라인 묶기 단위 (일/월/연) — v1.4.0 */
+    fun setTimelineUnit(unit: TimelineUnit) {
+        if (_state.value.timelineUnit == unit) return
+        _state.update { it.copy(timelineUnit = unit) }
+        persistSession()
+    }
+
+    /** 👶 성장 프로필(애칭·생일) 저장 — SharedPreferences 로컬 저장, 비워 두면 미설정 */
+    fun updateProfile(nickname: String, birthday: String?) {
+        val cleanNick = nickname.trim().take(24).ifEmpty { GrowthProfile.DEFAULT_NICKNAME }
+        val cleanBirthday = Growth.parseDate(birthday)?.toString()
+        val profile = GrowthProfile(nickname = cleanNick, birthday = cleanBirthday)
+        runCatching { growthStore.save(profile) }
+        _state.update { it.copy(growth = profile) }
+        setMessage(
+            if (cleanBirthday == null) "프로필을 저장했어요. 생일을 입력하면 월령 배지가 보여요."
+            else "👶 ${profile.displayName} 프로필을 저장했어요."
+        )
+    }
+
+    /** 💬 사진 상세 뷰어의 짧은 성장 메모 저장 (filesDir/photo_notes.json) */
+    fun setNote(photoId: Long, memo: String) {
+        val clean = memo.trim().take(PhotoNotesStore.MAX_MEMO_LENGTH)
+        _state.update { cur ->
+            val prev = cur.notes[photoId] ?: PhotoNote.EMPTY
+            val next = prev.copy(memo = clean)
+            val map = cur.notes.toMutableMap()
+            if (next.isEmpty) map.remove(photoId) else map[photoId] = next
+            cur.copy(notes = map)
+        }
+        saveNotesAsync()
+    }
+
+    /** ⭐ 사진 상세 뷰어의 '중요 순간' 배지 토글 */
+    fun toggleImportant(photoId: Long) {
+        var nowImportant = false
+        _state.update { cur ->
+            val prev = cur.notes[photoId] ?: PhotoNote.EMPTY
+            val next = prev.copy(important = !prev.important)
+            nowImportant = next.important
+            val map = cur.notes.toMutableMap()
+            if (next.isEmpty) map.remove(photoId) else map[photoId] = next
+            cur.copy(notes = map)
+        }
+        saveNotesAsync()
+        setMessage(if (nowImportant) "⭐ 중요 순간으로 표시했어요." else "중요 순간 표시를 해제했어요.")
+    }
+
+    private fun saveNotesAsync() {
+        val snap = _state.value.notes
+        runCatching { saveExecutor.execute { runCatching { notesStore.save(snap) } } }
     }
 
     fun setMode(mode: ShootMode) {
@@ -536,7 +623,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 progressTotal = 0,
                 restoredCount = 0,
                 cachedCount = cached,
-                timelineSelectedIds = emptySet()
+                timelineSelectedIds = emptySet(),
+                swipeUndo = emptyList()
             )
         }
         persistSession()
@@ -879,6 +967,51 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         persistSession()
     }
 
+    /** 길게 눌러 드래그 다중 선택 — 방문한 사진들을 한 번에 정리 대상에 추가 (즐겨찾기는 보호) */
+    fun selectTimelineMany(photoIds: Collection<Long>) {
+        if (photoIds.isEmpty()) return
+        val st = _state.value
+        val add = photoIds.filterTo(HashSet()) { it !in st.favoriteIds && it !in st.timelineSelectedIds }
+        if (add.isEmpty()) return
+        _state.update { cur -> cur.copy(timelineSelectedIds = cur.timelineSelectedIds + add) }
+        persistSession()
+    }
+
+    /** 선택한 사진 일괄 ⭐ 즐겨찾기 (즐겨찾기는 삭제 대상에서 자동 보호) */
+    fun favoriteMany(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        var added = 0
+        _state.update { cur ->
+            val toAdd = ids.filterTo(HashSet()) { it !in cur.favoriteIds }
+            added = toAdd.size
+            cur.copy(
+                favoriteIds = cur.favoriteIds + toAdd,
+                keptIds = cur.keptIds + toAdd,
+                timelineSelectedIds = cur.timelineSelectedIds - toAdd
+            )
+        }
+        if (added > 0) {
+            keptCustomized = true
+            persistSession()
+            setMessage("⭐ ${added}장을 즐겨찾기에 추가했어요. 정리 대상에서 보호돼요.")
+        }
+    }
+
+    /** 선택한 사진 일괄 보관(남김) — 정리 대상에서 빼고 남길 사진으로 표시 */
+    fun keepTimelineMany(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        val set = ids.toSet()
+        _state.update { cur ->
+            cur.copy(
+                timelineSelectedIds = cur.timelineSelectedIds - set,
+                keptIds = cur.keptIds + set
+            )
+        }
+        keptCustomized = true
+        persistSession()
+        setMessage("🙆 ${set.size}장을 보관(남김)으로 표시했어요.")
+    }
+
     // ── 🃏 스와이프 정리 모드용: 한 장 단위 남김/정리/즐겨찾기 ──────────────
 
     /** 스와이프 '남김' (추억 추천 묶음) */
@@ -917,6 +1050,56 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         persistSession()
     }
 
+    // ── 🃏 스와이프 정리 모드 v1.4.0: 실행 취소(Undo) 스택 ─────────────────────
+
+    /**
+     * 스와이프 결정 적용(남김/정리/즐겨찾기). 즐겨찾기 보호에 막히면 false.
+     * 이전 상태를 스택에 쌓아 두어 execution undo 로 그대로 되돌릴 수 있다.
+     */
+    fun applySwipe(photoId: Long, origin: SwipeOrigin, action: SwipeAction): Boolean {
+        val st = _state.value
+        val snap = SwipeUndoRules.Snapshot(st.keptIds, st.timelineSelectedIds, st.favoriteIds)
+        val result = SwipeUndoRules.apply(snap, photoId, origin, action) ?: run {
+            setMessage("⭐ 즐겨찾기 사진은 보호 중이라 정리 대상으로 바꿀 수 없어요.")
+            return false
+        }
+        val (next, entry) = result
+        _state.update { cur ->
+            cur.copy(
+                keptIds = next.keptIds,
+                timelineSelectedIds = next.timelineSelectedIds,
+                favoriteIds = next.favoriteIds,
+                swipeUndo = (cur.swipeUndo + entry).takeLast(SWIPE_UNDO_LIMIT)
+            )
+        }
+        keptCustomized = true
+        persistSession()
+        return true
+    }
+
+    /** ↩ 마지막 스와이프 결정 되돌리기 — 되돌린 사진 id (스택이 비었으면 null) */
+    fun undoSwipe(): Long? {
+        val st = _state.value
+        val entry = st.swipeUndo.lastOrNull() ?: return null
+        val snap = SwipeUndoRules.Snapshot(st.keptIds, st.timelineSelectedIds, st.favoriteIds)
+        val restored = SwipeUndoRules.undo(snap, entry)
+        _state.update { cur ->
+            cur.copy(
+                keptIds = restored.keptIds,
+                timelineSelectedIds = restored.timelineSelectedIds,
+                favoriteIds = restored.favoriteIds,
+                swipeUndo = cur.swipeUndo.dropLast(1)
+            )
+        }
+        persistSession()
+        return entry.photoId
+    }
+
+    fun clearSwipeUndo() {
+        if (_state.value.swipeUndo.isEmpty()) return
+        _state.update { it.copy(swipeUndo = emptyList()) }
+    }
+
     // ── 실제 삭제 (Android 11+ 공식 MediaStore 삭제 API + 이하 버전 호환) ───────
 
     /** 추억 추천 탭: 그룹에서 '정리'로 남은 사진 일괄 삭제 (즐겨찾기 제외) */
@@ -946,12 +1129,24 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val resolver = getApplication<Application>().contentResolver
         deleteOrigin = origin
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val pending = MediaStore.createDeleteRequest(resolver, targets.map { it.uri })
+            if (SafeDeletePolicy.usesTrash(Build.VERSION.SDK_INT)) {
+                // v1.4.0 2단계 안전 삭제: OS 30일 휴지통으로 안전하게 이동하는 createTrashRequest 가 기본
+                // (일부 기기에서 휴지통 요청을 지원하지 않으면 기존 삭제 확인 요청으로 폴백)
+                val uris = targets.map { it.uri }
+                val pending = try {
+                    deleteUsesTrash = true
+                    MediaStore.createTrashRequest(resolver, uris, true)
+                } catch (_: Throwable) {
+                    deleteUsesTrash = false
+                    MediaStore.createDeleteRequest(resolver, uris)
+                }
                 pendingSystemIds = targets.map { it.id }
                 deleteChannel = DeleteChannel.SYSTEM
-                _state.update { it.copy(pendingPlan = DeletePlan.LaunchSystem(pending.intentSender, targets.size)) }
+                _state.update {
+                    it.copy(pendingPlan = DeletePlan.LaunchSystem(pending.intentSender, targets.size, trashed = deleteUsesTrash))
+                }
             } else {
+                deleteUsesTrash = false
                 legacyQueue.clear()
                 legacyQueue.addAll(targets.map { it.id })
                 legacyDeleted.clear()
@@ -989,8 +1184,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 legacyQueue.removeFirst()
             } catch (e: RecoverableSecurityException) {
                 // Android 10: 시스템이 건별 삭제 동의를 요청한다
+                deleteUsesTrash = false
                 _state.update {
-                    it.copy(pendingPlan = DeletePlan.LaunchSystem(e.userAction.actionIntent.intentSender, legacyQueue.size))
+                    it.copy(pendingPlan = DeletePlan.LaunchSystem(e.userAction.actionIntent.intentSender, legacyQueue.size, trashed = false))
                 }
                 return
             } catch (e: SecurityException) {
@@ -1003,7 +1199,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val done = legacyDeleted.toList()
         legacyDeleted.clear()
         deleteChannel = DeleteChannel.NONE
-        finishDelete(done)
+        finishDelete(done, trashed = false)
     }
 
     fun onWritePermissionResult(granted: Boolean) {
@@ -1020,9 +1216,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         when (deleteChannel) {
             DeleteChannel.SYSTEM -> {
                 val ids = pendingSystemIds
+                val trashed = deleteUsesTrash
                 pendingSystemIds = emptyList()
                 deleteChannel = DeleteChannel.NONE
-                if (approved) finishDelete(ids) else setMessage("삭제를 취소했어요.")
+                if (approved) finishDelete(ids, trashed) else setMessage("삭제를 취소했어요.")
             }
 
             DeleteChannel.LEGACY -> {
@@ -1034,7 +1231,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     deleteChannel = DeleteChannel.NONE
                     val done = legacyDeleted.toList()
                     legacyDeleted.clear()
-                    if (done.isNotEmpty()) finishDelete(done) else setMessage("삭제를 취소했어요.")
+                    if (done.isNotEmpty()) finishDelete(done, trashed = false) else setMessage("삭제를 취소했어요.")
                 }
             }
 
@@ -1050,7 +1247,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         setMessage("삭제 확인창을 열지 못했어요${if (reason.isNullOrBlank()) "" else ": $reason"}")
     }
 
-    private fun finishDelete(ids: List<Long>) {
+    private fun finishDelete(ids: List<Long>, trashed: Boolean) {
         if (ids.isEmpty()) {
             setMessage("삭제된 사진이 없어요.")
             return
@@ -1072,15 +1269,21 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 favoriteIds = st.favoriteIds - idSet,
                 ungroupedIds = st.ungroupedIds - idSet,
                 keptIds = st.keptIds - idSet,
+                notes = st.notes - idSet,
+                swipeUndo = st.swipeUndo.filterNot { it.photoId in idSet },
                 cachedCount = countCached(filtered)
             )
         }
+        saveNotesAsync()
         if (_state.value.phase == Phase.RESULT) {
             regroup()
         } else {
             persistSession()
         }
-        setMessage("사진 ${ids.size}장을 정리했어요.")
+        setMessage(
+            if (trashed) "🗑 사진 ${ids.size}장을 30일 휴지통으로 옮겼어요. 휴지통에서 30일 안에 되돌릴 수 있어요."
+            else "사진 ${ids.size}장을 정리했어요."
+        )
     }
 
     fun consumePlan() {
@@ -1180,10 +1383,14 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         analysisJob?.cancel()
         regroupJob?.cancel()
         analyzer.close()
-        // 대기 중인 저장이 모두 끝난 뒤 마지막 세션을 한 번 더 남긴다 (분석 중 닫혀도 이어하기 유지)
+        // 대기 중인 저장이 모두 끝난 뒤 마지막 세션과 메모를 한 번 더 남긴다 (분석 중 닫혀도 이어하기 유지)
         runCatching {
             val snap = snapshotSession()
-            saveExecutor.submit { runCatching { sessionStore.save(snap) } }.get(1, TimeUnit.SECONDS)
+            val notes = _state.value.notes
+            saveExecutor.submit {
+                runCatching { sessionStore.save(snap) }
+                runCatching { notesStore.save(notes) }
+            }.get(1, TimeUnit.SECONDS)
         }
         runCatching { saveExecutor.shutdown() }
     }
@@ -1192,6 +1399,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         const val ANALYSIS_PARALLELISM = 3
         /** 분석 중 이 장수마다 특징 캐시 파일에 덧붙여 저장한다 */
         const val CACHE_SAVE_EVERY = 20
+        /** 스와이프 실행 취소 스택 최대 개수 */
+        const val SWIPE_UNDO_LIMIT = 30
 
         fun hasMediaPermission(context: android.content.Context): Boolean {
             val permission = requiredMediaPermission()

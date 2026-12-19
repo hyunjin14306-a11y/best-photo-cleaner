@@ -4,11 +4,23 @@ import android.net.Uri
 import com.bestphoto.cleaner.data.CachedFeature
 import com.bestphoto.cleaner.data.FeatureCacheStore
 import com.bestphoto.cleaner.data.GalleryPhoto
+import com.bestphoto.cleaner.data.Growth
+import com.bestphoto.cleaner.data.GrowthProfile
+import com.bestphoto.cleaner.data.GrowthProfileStore
+import com.bestphoto.cleaner.data.OnThisDay
 import com.bestphoto.cleaner.data.PersistedSession
+import com.bestphoto.cleaner.data.PhotoNote
+import com.bestphoto.cleaner.data.PhotoNotesStore
+import com.bestphoto.cleaner.data.SafeDeletePolicy
 import com.bestphoto.cleaner.data.Sensitivity
 import com.bestphoto.cleaner.data.SessionStore
 import com.bestphoto.cleaner.data.ShootMode
+import com.bestphoto.cleaner.data.SwipeAction
+import com.bestphoto.cleaner.data.SwipeOrigin
+import com.bestphoto.cleaner.data.SwipeUndoRules
 import com.bestphoto.cleaner.data.Timeline
+import com.bestphoto.cleaner.data.TimelineUnit
+import com.bestphoto.cleaner.data.ViewSize
 import com.bestphoto.cleaner.data.YearAlbumExporter
 
 /**
@@ -183,7 +195,8 @@ object SelfCheck {
                 groupBasis = "folder",
                 viewSize = "feed",
                 yearFilter = 2026,
-                excludedBuckets = listOf("EPIK", "Screenshots")
+                excludedBuckets = listOf("EPIK", "Screenshots"),
+                timelineUnit = "month"
             )
             val back = SessionStore.parse(SessionStore.encode(s))
             val ok = back == s
@@ -191,7 +204,7 @@ object SelfCheck {
                 Result(
                     "이어하기 세션 직렬화 왕복",
                     ok,
-                    "탭·모드·민감도·앨범·남길 사진·타임라인 선택·진행 플래그·즐겨찾기·그룹풀기·묶음기준·보기크기·연도필터·🚫제외폴더 일치=$ok"
+                    "탭·모드·민감도·앨범·남길 사진·타임라인 선택·진행 플래그·즐겨찾기·그룹풀기·묶음기준·보기크기·연도필터·🚫제외폴더·🕒타임라인단위 일치=$ok"
                 )
             )
         }
@@ -203,8 +216,8 @@ object SelfCheck {
             val ok = back != null && back.tab == "BEST" && back.keptIds == listOf(1L) &&
                 back.favoriteIds.isEmpty() && back.ungroupedIds.isEmpty() &&
                 back.groupBasis == "date" && back.viewSize == "two" && back.yearFilter == 0 &&
-                back.excludedBuckets.isEmpty()
-            results.add(Result("v1.1.0 세션 하위 호환", ok, "옛 세션 → 즐겨찾기/그룹풀기/제외폴더 빈 값 · 날짜별 · 2열 · 연도 전체 기본값"))
+                back.excludedBuckets.isEmpty() && back.timelineUnit == "day"
+            results.add(Result("v1.1.0 세션 하위 호환", ok, "옛 세션 → 즐겨찾기/그룹풀기/제외폴더 빈 값 · 날짜별 · 2열 · 연도 전체 · 타임라인 일별 기본값"))
         }
 
         // 10) 날짜별 타임라인: 날짜 그룹·제목(yyyy년 M월 d일 (E))·월별 점프 인덱스
@@ -502,6 +515,171 @@ object SelfCheck {
                     "📅 달력 날짜·월 필터(v1.3.1)",
                     ok,
                     "12/18 → ${day.size}장 · 12월 → ${dec.size}장 · 11월 → ${nov.size}장 · 2월 주=${febWeeks.size} · 12월 주=${decWeeks.size} · 안내 '$title'"
+                )
+            )
+        }
+
+        // 20) 👶 v1.4.0 성장 월령 배지
+        run {
+            val b = java.time.LocalDate.of(2024, 5, 10)
+            val d10 = Growth.ageLabel(b, java.time.LocalDate.of(2024, 5, 20))
+            val m5 = Growth.ageLabel(b, java.time.LocalDate.of(2024, 10, 10))
+            val y1 = Growth.ageLabel(b, java.time.LocalDate.of(2025, 5, 10))
+            val y1m2 = Growth.ageLabel(b, java.time.LocalDate.of(2025, 7, 10))
+            val before = Growth.ageLabel(b, java.time.LocalDate.of(2024, 5, 9))
+            val none = Growth.ageLabel(null as java.time.LocalDate?, java.time.LocalDate.of(2026, 12, 19))
+            val fmt = Growth.formatBirthdayDigits("20240510")
+            val ok = d10 == "생후 10일" && m5 == "생후 5개월" && y1 == "1살" && y1m2 == "1살 2개월" &&
+                before == null && none == null && fmt == "2024-05-10" && Growth.parseDate("2024-02-30") == null &&
+                Growth.parseDate("2024-05-10")?.toString() == "2024-05-10"
+            results.add(
+                Result(
+                    "👶 성장 월령 배지(v1.4.0)",
+                    ok,
+                    "10일=$d10 · 5개월=$m5 · 1살=$y1 · 1살2개월=$y1m2 · 생일전/미설정=null=$before/$none · 자동정리=$fmt"
+                )
+            )
+        }
+
+        // 21) 🕰️ 그해 오늘(±1일): 과거 연도만, 최근 연도부터
+        run {
+            val zone = java.time.ZoneId.of("Asia/Seoul")
+            val today = java.time.LocalDate.of(2026, 12, 18)
+            fun ms(y: Int, mo: Int, d: Int): Long =
+                java.time.LocalDateTime.of(y, mo, d, 12, 0).atZone(zone).toInstant().toEpochMilli()
+            fun gp(id: Long, t: Long) = GalleryPhoto(
+                id = id, uri = Uri.parse("content://test/$id"), displayName = "o$id.jpg",
+                dateTakenMs = t, dateModifiedMs = t, bucketId = "b", bucketName = "카메라",
+                width = 10, height = 10, sizeBytes = 1000L, mimeType = "image/jpeg"
+            )
+            val photos = listOf(
+                gp(1, ms(2025, 12, 18)), gp(2, ms(2025, 12, 19)), gp(3, ms(2024, 12, 17)),
+                gp(4, ms(2026, 12, 18)), gp(5, ms(2025, 6, 1))
+            )
+            val moments = OnThisDay.collect(photos, today, 1, zone)
+            val m1 = moments.firstOrNull { it.yearsAgo == 1 }
+            val m2 = moments.firstOrNull { it.yearsAgo == 2 }
+            val ok = moments.size == 2 && m1?.photos?.map { it.id }?.toSet() == setOf(1L, 2L) && m1.label == "1년 전 오늘" &&
+                m2?.photos?.map { it.id } == listOf(3L) && m2.dateLabel == "2024.12.17" &&
+                moments.none { m -> m.photos.any { it.id == 4L || it.id == 5L } }
+            results.add(
+                Result(
+                    "🕰️ 그해 오늘 추억 카드(v1.4.0)",
+                    ok,
+                    "묶음 ${moments.size}개 · 1년전 ${m1?.photos?.size ?: 0}장 · 2년전 ${m2?.photos?.size ?: 0}장 · 올해/다른날 제외=${moments.none { m -> m.photos.any { it.id == 4L || it.id == 5L } }}"
+                )
+            )
+        }
+
+        // 22) 🕒 v1.4.0 타임라인 일/월/연 묶기 + 월별·연별 점프
+        run {
+            val zone = java.time.ZoneId.of("Asia/Seoul")
+            fun ms(y: Int, mo: Int, d: Int): Long =
+                java.time.LocalDateTime.of(y, mo, d, 12, 0).atZone(zone).toInstant().toEpochMilli()
+            fun gp(id: Long, t: Long) = GalleryPhoto(
+                id = id, uri = Uri.parse("content://test/$id"), displayName = "m$id.jpg",
+                dateTakenMs = t, dateModifiedMs = t, bucketId = "b", bucketName = "카메라",
+                width = 10, height = 10, sizeBytes = 1000L, mimeType = "image/jpeg"
+            )
+            val photos = listOf(
+                gp(1, ms(2026, 12, 18)), gp(2, ms(2026, 12, 1)),
+                gp(3, ms(2026, 11, 20)), gp(4, ms(2025, 12, 18))
+            )
+            val day = Timeline.buildGrouped(photos, TimelineUnit.DAY, zone)
+            val month = Timeline.buildGrouped(photos, TimelineUnit.MONTH, zone)
+            val year = Timeline.buildGrouped(photos, TimelineUnit.YEAR, zone)
+            val mHeaders = month.entries.filterIsInstance<Timeline.Entry.Header>()
+            val yHeaders = year.entries.filterIsInstance<Timeline.Entry.Header>()
+            val dHeader0 = day.entries.filterIsInstance<Timeline.Entry.Header>().firstOrNull()
+            val ok = month.photoCount == 4 && year.photoCount == 4 && day.photoCount == 4 &&
+                mHeaders.map { it.title } == listOf("2026년 12월", "2026년 11월", "2025년 12월") &&
+                mHeaders.firstOrNull()?.count == 2 &&
+                month.months.map { it.monthKey } == listOf("2026", "2025") && month.months.firstOrNull()?.count == 3 &&
+                month.months.firstOrNull()?.label == "2026년" &&
+                yHeaders.map { it.title } == listOf("2026년", "2025년") && yHeaders.firstOrNull()?.count == 3 &&
+                year.months.size == 2 &&
+                dHeader0?.latestMs == ms(2026, 12, 18) &&
+                TimelineUnit.fromKey("month") == TimelineUnit.MONTH && TimelineUnit.fromKey(null) == TimelineUnit.DAY
+            results.add(
+                Result(
+                    "🕒 타임라인 일/월/연 묶기(v1.4.0)",
+                    ok,
+                    "월별 머리글 ${mHeaders.map { it.title }} · 연별 머리글 ${yHeaders.map { it.title }} · 연도 점프 ${month.months.map { "${it.label}(${it.count}장)" }} · 일별 최신ms=${dHeader0?.latestMs == ms(2026, 12, 18)}"
+                )
+            )
+        }
+
+        // 23) 💬 성장 메모·중요 순간 저장 왕복 + 메모 검색 + 4열 보기(v1.4.0)
+        run {
+            val notes = mapOf(
+                11L to PhotoNote(memo = "첫 웃음", important = true),
+                22L to PhotoNote(memo = "첫 걸음마", important = false),
+                33L to PhotoNote(memo = "   ", important = false)
+            )
+            val back = PhotoNotesStore.decode(PhotoNotesStore.encode(notes))
+            val found = PhotoNotesStore.searchIds(back, "웃음")
+            val foundNone = PhotoNotesStore.searchIds(back, "없는말")
+            val ok = back.size == 2 && back[11L]?.memo == "첫 웃음" && back[11L]?.important == true &&
+                back[22L]?.important == false && back[33L] == null &&
+                found == setOf(11L) && foundNone.isEmpty() &&
+                ViewSize.fromKey("four").columns == 4 && ViewSize.entries.size == 4
+            results.add(
+                Result(
+                    "💬 성장 메모·중요 순간·4열 보기(v1.4.0)",
+                    ok,
+                    "저장 ${back.size}건(빈 메모 제외=${back[33L] == null}) · '웃음' 검색=${found.size}장 · 4열=${ViewSize.fromKey("four").columns}열"
+                )
+            )
+        }
+
+        // 24) 👶 성장 프로필 직렬화 왕복(애칭·생일, 빈 입력은 기본 문구)
+        run {
+            val p = GrowthProfile(nickname = "테스트 아기", birthday = "2024-05-10")
+            val back = GrowthProfileStore.decode(GrowthProfileStore.encode(p))
+            val cleared = GrowthProfileStore.decode(GrowthProfileStore.encode(GrowthProfile(nickname = "  ", birthday = null)))
+            val ok = back == p && cleared?.nickname == GrowthProfile.DEFAULT_NICKNAME && cleared?.birthday == null &&
+                GrowthProfile().nickname == "우리 아이" && GrowthProfile().birthday == null
+            results.add(
+                Result(
+                    "👶 성장 프로필 저장 왕복(v1.4.0)",
+                    ok,
+                    "애칭·생일 왕복=$ok · 빈 애칭→'${cleared?.nickname}' · 기본 생일=미설정 · 코드에 개인정보 하드코딩 없음"
+                )
+            )
+        }
+
+        // 25) 🗑 v1.4.0 2단계 안전 삭제 정책: API 30+ 는 OS 30일 휴지통 우선
+        run {
+            val ok = SafeDeletePolicy.usesTrash(30) && SafeDeletePolicy.usesTrash(35) &&
+                !SafeDeletePolicy.usesTrash(29) && !SafeDeletePolicy.usesTrash(26)
+            results.add(
+                Result(
+                    "🗑 30일 휴지통 우선 삭제 정책(v1.4.0)",
+                    ok,
+                    "API 30+=휴지통(createTrashRequest) · API 29-=기존 삭제 확인/복구권한 폴백 · 판정=$ok"
+                )
+            )
+        }
+
+        // 26) ↩ v1.4.0 스와이프 실행 취소 스택: 적용→되돌리기 왕복, 즐겨찾기 보호
+        run {
+            val s0 = SwipeUndoRules.Snapshot(
+                keptIds = setOf(1L), timelineSelectedIds = setOf(3L), favoriteIds = setOf(2L)
+            )
+            val r1 = SwipeUndoRules.apply(s0, 1L, SwipeOrigin.MEMORY, SwipeAction.DELETE)!!
+            val r2 = SwipeUndoRules.apply(r1.first, 1L, SwipeOrigin.MEMORY, SwipeAction.FAVORITE)!!
+            val u2 = SwipeUndoRules.undo(r2.first, r2.second)
+            val u1 = SwipeUndoRules.undo(u2, r1.second)
+            val blocked = SwipeUndoRules.apply(s0, 2L, SwipeOrigin.MEMORY, SwipeAction.DELETE)
+            val keep = SwipeUndoRules.apply(s0, 3L, SwipeOrigin.TIMELINE, SwipeAction.KEEP)!!
+            val ok = r1.first.keptIds.isEmpty() &&
+                r2.first.favoriteIds == setOf(1L, 2L) && r2.first.keptIds == setOf(1L) &&
+                u2 == r1.first && u1 == s0 && blocked == null && keep.first.timelineSelectedIds.isEmpty()
+            results.add(
+                Result(
+                    "↩ 스와이프 실행 취소 스택(v1.4.0)",
+                    ok,
+                    "정리→즐겨찾기 적용 후 2회 되돌리기 원상복구=${u1 == s0} · 즐겨찾기 정리 차단=${blocked == null} · 타임라인 남김=${keep.first.timelineSelectedIds.isEmpty()}"
                 )
             )
         }

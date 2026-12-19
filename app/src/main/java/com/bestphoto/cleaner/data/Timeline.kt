@@ -6,6 +6,17 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+/** 타임라인 묶기 단위 (v1.4.0 — 일 / 월 / 연) */
+enum class TimelineUnit(val key: String, val label: String) {
+    DAY("day", "일별"),
+    MONTH("month", "월별"),
+    YEAR("year", "연별");
+
+    companion object {
+        fun fromKey(key: String?): TimelineUnit = entries.firstOrNull { it.key == key } ?: DAY
+    }
+}
+
 /**
  * 베베메모 스타일 날짜별 타임라인을 만들기 위한 순수 계산.
  * 촬영 시각(가장 최근 → 오래된 순)으로 날짜 머리글 + 사진 항목을 번갈아 나열하고,
@@ -20,7 +31,9 @@ object Timeline {
             val monthKey: String,
             val monthLabel: String,
             val count: Int,
-            val photoIds: List<Long>
+            val photoIds: List<Long>,
+            /** 이 묶음에서 가장 최근 사진의 촬영 시각(ms) — 월령 배지 계산 기준 */
+            val latestMs: Long = 0L
         ) : Entry
 
         data class Photo(val photo: GalleryPhoto) : Entry
@@ -122,7 +135,26 @@ object Timeline {
     fun headerIndex(built: Built, dateKey: String): Int =
         built.entries.indexOfFirst { it is Entry.Header && it.dateKey == dateKey }
 
-    fun build(photos: List<GalleryPhoto>, zone: ZoneId = ZoneId.systemDefault()): Built {
+    private fun groupKeyOf(date: LocalDate?, unit: TimelineUnit): String = when (unit) {
+        TimelineUnit.DAY -> date?.toString() ?: UNKNOWN_KEY
+        TimelineUnit.MONTH -> date?.let { String.format(Locale.US, "%04d-%02d", it.year, it.monthValue) } ?: UNKNOWN_KEY
+        TimelineUnit.YEAR -> date?.let { "${it.year}" } ?: UNKNOWN_KEY
+    }
+
+    fun build(photos: List<GalleryPhoto>, zone: ZoneId = ZoneId.systemDefault()): Built =
+        buildGrouped(photos, TimelineUnit.DAY, zone)
+
+    /**
+     * 타임라인을 일 / 월 / 연 단위로 묶어 만든다.
+     * - DAY: 날짜 머리글 + 월 칩 점프(기존 v1.1~v1.3 동작과 동일)
+     * - MONTH: "2026년 12월" 머리글 + 연도 칩 점프
+     * - YEAR: "2026년" 머리글 + 연도 칩 점프
+     */
+    fun buildGrouped(
+        photos: List<GalleryPhoto>,
+        unit: TimelineUnit,
+        zone: ZoneId = ZoneId.systemDefault()
+    ): Built {
         val sorted = sortedPhotos(photos)
         val entries = ArrayList<Entry>(sorted.size + 16)
         val months = ArrayList<MonthJump>()
@@ -130,41 +162,54 @@ object Timeline {
 
         var i = 0
         while (i < sorted.size) {
-            val date = dateOf(sorted[i].dateTakenMs, zone)
-            val dateKey = date?.toString() ?: UNKNOWN_KEY
-            val dayPhotos = ArrayList<GalleryPhoto>()
+            val firstDate = dateOf(sorted[i].dateTakenMs, zone)
+            val groupKey = groupKeyOf(firstDate, unit)
+            val headerTitle = when (unit) {
+                TimelineUnit.DAY -> firstDate?.let { title(it) } ?: UNKNOWN_TITLE
+                TimelineUnit.MONTH -> firstDate?.let { String.format(Locale.KOREA, "%d년 %d월", it.year, it.monthValue) } ?: UNKNOWN_TITLE
+                TimelineUnit.YEAR -> firstDate?.let { "${it.year}년" } ?: UNKNOWN_TITLE
+            }
+            val jumpKey = when (unit) {
+                TimelineUnit.DAY -> firstDate?.let { monthLabel(it) } ?: UNKNOWN_KEY
+                TimelineUnit.MONTH, TimelineUnit.YEAR -> firstDate?.let { "${it.year}" } ?: UNKNOWN_KEY
+            }
+            val jumpLabel = when (unit) {
+                TimelineUnit.DAY -> jumpKey
+                TimelineUnit.MONTH, TimelineUnit.YEAR -> if (jumpKey == UNKNOWN_KEY) UNKNOWN_KEY else "${jumpKey}년"
+            }
+            val groupPhotos = ArrayList<GalleryPhoto>()
+            var latestMs = 0L
             while (i < sorted.size) {
                 val d = dateOf(sorted[i].dateTakenMs, zone)
-                val k = d?.toString() ?: UNKNOWN_KEY
-                if (k != dateKey) break
-                dayPhotos.add(sorted[i])
+                if (groupKeyOf(d, unit) != groupKey) break
+                groupPhotos.add(sorted[i])
+                if (latestMs == 0L || sorted[i].dateTakenMs > latestMs) latestMs = sorted[i].dateTakenMs
                 i++
             }
-            val title = date?.let { title(it) } ?: UNKNOWN_TITLE
-            val monthKey = date?.let { monthLabel(it) } ?: UNKNOWN_KEY
             val headerIndex = entries.size
             entries.add(
                 Entry.Header(
-                    dateKey = dateKey,
-                    title = title,
-                    monthKey = monthKey,
-                    monthLabel = monthKey,
-                    count = dayPhotos.size,
-                    photoIds = dayPhotos.map { it.id }
+                    dateKey = groupKey,
+                    title = headerTitle,
+                    monthKey = jumpKey,
+                    monthLabel = jumpLabel,
+                    count = groupPhotos.size,
+                    photoIds = groupPhotos.map { it.id },
+                    latestMs = latestMs
                 )
             )
-            monthAt.add(monthKey)
-            if (monthKey != UNKNOWN_KEY) {
-                val idx = months.indexOfFirst { it.monthKey == monthKey }
+            monthAt.add(jumpKey)
+            if (jumpKey != UNKNOWN_KEY) {
+                val idx = months.indexOfFirst { it.monthKey == jumpKey }
                 if (idx >= 0) {
-                    months[idx] = months[idx].copy(count = months[idx].count + dayPhotos.size)
+                    months[idx] = months[idx].copy(count = months[idx].count + groupPhotos.size)
                 } else {
-                    months.add(MonthJump(monthKey, monthKey, headerIndex, dayPhotos.size))
+                    months.add(MonthJump(jumpKey, jumpLabel, headerIndex, groupPhotos.size))
                 }
             }
-            for (p in dayPhotos) {
+            for (p in groupPhotos) {
                 entries.add(Entry.Photo(p))
-                monthAt.add(monthKey)
+                monthAt.add(jumpKey)
             }
         }
         return Built(entries, months, monthAt.toTypedArray())

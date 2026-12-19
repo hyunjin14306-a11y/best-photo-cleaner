@@ -13,6 +13,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -47,6 +49,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -67,6 +70,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -88,14 +92,21 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -115,13 +126,23 @@ import com.bestphoto.cleaner.analysis.YearAlbumPicker
 import com.bestphoto.cleaner.data.AlbumSummary
 import com.bestphoto.cleaner.data.DatePeriod
 import com.bestphoto.cleaner.data.GalleryPhoto
+import com.bestphoto.cleaner.data.Growth
+import com.bestphoto.cleaner.data.GrowthProfile
 import com.bestphoto.cleaner.data.GroupBasis
+import com.bestphoto.cleaner.data.OnThisDay
+import com.bestphoto.cleaner.data.OnThisDayMoment
+import com.bestphoto.cleaner.data.PhotoNote
+import com.bestphoto.cleaner.data.PhotoNotesStore
 import com.bestphoto.cleaner.data.Sensitivity
 import com.bestphoto.cleaner.data.ShootMode
+import com.bestphoto.cleaner.data.SwipeAction
+import com.bestphoto.cleaner.data.SwipeOrigin
 import com.bestphoto.cleaner.data.Timeline
+import com.bestphoto.cleaner.data.TimelineUnit
 import com.bestphoto.cleaner.data.ViewSize
 import com.bestphoto.cleaner.data.YearAlbumExporter
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -130,8 +151,6 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
-
-private enum class SwipeOrigin { MEMORY, TIMELINE }
 
 @Composable
 fun PhotoCleanerApp(viewModel: PhotoCleanerViewModel = viewModel()) {
@@ -363,6 +382,9 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
     // v1.3.1 — 📷 사진만 보기(상단 헤더 접기) · 메인 대시보드 달력의 선택 날짜
     var photoOnly by rememberSaveable { mutableStateOf(false) }
     var selectedDateKey by rememberSaveable { mutableStateOf<String?>(null) }
+    // v1.4.0 — 성장 프로필 설정 시트 · 비교 다이얼로그 나란히 보기 초기값
+    var showProfileEdit by remember { mutableStateOf(false) }
+    var compareSideBySide by remember { mutableStateOf(false) }
 
     // 🚫 제외 폴더 사진은 화면 집계·추천·삭제 어디에도 섞이지 않는다
     val visiblePhotos = remember(state.allPhotos, state.excludedBuckets) {
@@ -412,6 +434,14 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
     val yearFilter = state.yearFilter
     val yearTotal = if (yearFilter != null) (yearCounts[yearFilter] ?: 0) else visiblePhotos.size
     val excludedCount = state.excludedBuckets.size
+    // v1.4.0 — ✨ EPIK 제외 상태 · 🕰️ 그해 오늘 추억 카드
+    val epikBuckets = remember(state.allPhotos) {
+        state.allPhotos.map { it.bucketName }.distinct().filter { isEpikBucket(it) }
+    }
+    val epikExcludedCount = remember(epikBuckets, state.excludedBuckets) {
+        epikBuckets.count { it in state.excludedBuckets }
+    }
+    val moments = remember(visiblePhotos) { OnThisDay.collect(visiblePhotos) }
 
     // ── v1.3.1 메인 대시보드 달력 상태 (월 이동 · 날짜별 장수 · 날짜 필터) ──────────
     val latestPhotoDate = remember(visiblePhotos) {
@@ -516,9 +546,13 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
 
                 HomeTab.CALENDAR, HomeTab.TIMELINE -> {
                     if (timelineSelectedPhotos.isNotEmpty()) {
-                        DeleteBottomBar(
-                            "선택한 ${timelineSelectedPhotos.size}장 삭제 · ${formatBytes(timelineSelectedBytes)}"
-                        ) { showTimelineDeleteConfirm = true }
+                        TimelineSelectionBar(
+                            count = timelineSelectedPhotos.size,
+                            bytes = timelineSelectedBytes,
+                            onFavorite = { viewModel.favoriteMany(timelineSelectedPhotos.map { it.id }) },
+                            onKeep = { viewModel.keepTimelineMany(timelineSelectedPhotos.map { it.id }) },
+                            onDelete = { showTimelineDeleteConfirm = true }
+                        )
                     }
                 }
 
@@ -539,6 +573,9 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                     yearCounts = yearCounts,
                     yearTotal = yearTotal,
                     excludedCount = excludedCount,
+                    epikBucketCount = epikBuckets.size,
+                    epikExcludedCount = epikExcludedCount,
+                    moments = moments,
                     multiCount = multiGroups.size,
                     singleCount = singleGroups.size,
                     keptCount = keptCount,
@@ -553,11 +590,26 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                     selectedDateKey = selectedDateKey,
                     onStepMonth = stepCalMonth,
                     onSelectDate = selectDateKey,
+                    onOpenProfileEdit = { showProfileEdit = true },
+                    onOpenMoment = { list, id ->
+                        previewOverride = list
+                        previewFromFavorites = false
+                        previewPhotoId = id
+                    },
                     onOpenCompare = { groupKey, photoId ->
                         compareKey = groupKey
                         compareStartId = photoId
+                        compareSideBySide = false
                     },
-                    onOpenSwipe = { swipeOrigin = SwipeOrigin.MEMORY },
+                    onOpenCompareSideBySide = { groupKey ->
+                        compareKey = groupKey
+                        compareStartId = null
+                        compareSideBySide = true
+                    },
+                    onOpenSwipe = {
+                        viewModel.clearSwipeUndo()
+                        swipeOrigin = SwipeOrigin.MEMORY
+                    },
                     onOpenPick = openPick,
                     onOpenFolderExclude = openFolderExclude
                 )
@@ -604,7 +656,10 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                     onStepMonth = stepCalMonth,
                     onSelectDate = selectDateKey,
                     onOpenPreview = openPreviewFromTimeline,
-                    onOpenSwipe = { swipeOrigin = SwipeOrigin.TIMELINE },
+                    onOpenSwipe = {
+                        viewModel.clearSwipeUndo()
+                        swipeOrigin = SwipeOrigin.TIMELINE
+                    },
                     onOpenPick = openPick,
                     onOpenFolderExclude = openFolderExclude
                 )
@@ -641,11 +696,11 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("정리할 사진 ${deletePhotos.size}장을 삭제할까요?") },
+            title = { Text("정리할 사진 ${deletePhotos.size}장을 휴지통으로 보낼까요?") },
             text = {
                 Text(
-                    "정리 대상으로 남은 ${deletePhotos.size}장(약 ${formatBytes(deleteBytes)})을 휴지통으로 보내거나 삭제해요.\n" +
-                        "다음에 뜨는 안드로이드 시스템 확인창에서 최종 승인하면 정리돼요.\n\n" +
+                    "정리 대상으로 남은 ${deletePhotos.size}장(약 ${formatBytes(deleteBytes)})을 안드로이드 30일 휴지통으로 안전하게 옮겨요.\n" +
+                        "휴지통에서 30일 안에 되돌릴 수 있고, 다음에 뜨는 안드로이드 시스템 확인창에서 최종 승인하면 정리돼요.\n\n" +
                         "남길 사진 ${keptCount}장과 ⭐ 즐겨찾기 ${state.favoriteIds.size}장, 🚫 제외 폴더 사진은 그대로 보호돼요."
                 )
             },
@@ -659,7 +714,7 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError
                     )
-                ) { Text("삭제하기") }
+                ) { Text("🗑 휴지통으로 이동") }
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteConfirm = false }) { Text("취소") }
@@ -670,12 +725,12 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
     if (showTimelineDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showTimelineDeleteConfirm = false },
-            title = { Text("선택한 사진 ${timelineSelectedPhotos.size}장을 삭제할까요?") },
+            title = { Text("선택한 사진 ${timelineSelectedPhotos.size}장을 휴지통으로 보낼까요?") },
             text = {
                 Text(
                     "타임라인·달력에서 체크한 사진 ${timelineSelectedPhotos.size}장(약 ${formatBytes(timelineSelectedBytes)})을 " +
-                        "휴지통으로 보내거나 삭제해요.\n" +
-                        "다음에 뜨는 안드로이드 시스템 확인창에서 최종 승인하면 정리돼요.\n\n" +
+                        "안드로이드 30일 휴지통으로 안전하게 옮겨요.\n" +
+                        "휴지통에서 30일 안에 되돌릴 수 있고, 다음에 뜨는 안드로이드 시스템 확인창에서 최종 승인하면 정리돼요.\n\n" +
                         "체크하지 않은 사진과 ⭐ 즐겨찾기 사진은 그대로 유지돼요."
                 )
             },
@@ -689,7 +744,7 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError
                     )
-                ) { Text("삭제하기") }
+                ) { Text("🗑 휴지통으로 이동") }
             },
             dismissButton = {
                 TextButton(onClick = { showTimelineDeleteConfirm = false }) { Text("취소") }
@@ -707,7 +762,8 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
             keptIds = state.keptIds,
             favoriteIds = state.favoriteIds,
             mode = state.mode,
-            onDismiss = { compareKey = null; compareStartId = null },
+            initialSideBySide = compareSideBySide,
+            onDismiss = { compareKey = null; compareStartId = null; compareSideBySide = false },
             onToggle = viewModel::toggleKeep,
             onKeepOnly = { photoId, ids -> viewModel.keepOnly(photoId, ids) },
             onToggleFavorite = viewModel::toggleFavorite
@@ -729,10 +785,14 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
                 startPhotoId = previewId,
                 selectedIds = state.timelineSelectedIds,
                 favoriteIds = state.favoriteIds,
+                notes = state.notes,
+                birthday = state.growth.birthday,
                 allowSelect = !previewFromFavorites,
                 onDismiss = { previewPhotoId = null; previewOverride = null },
                 onToggleSelect = viewModel::toggleTimelineSelection,
-                onToggleFavorite = viewModel::toggleFavorite
+                onToggleFavorite = viewModel::toggleFavorite,
+                onSaveNote = viewModel::setNote,
+                onToggleImportant = viewModel::toggleImportant
             )
         } else {
             LaunchedEffect(previewId) { previewPhotoId = null; previewOverride = null }
@@ -745,20 +805,20 @@ private fun HomeScreen(state: UiState, viewModel: PhotoCleanerViewModel) {
             origin = swipe,
             photos = swipePhotos,
             state = state,
-            onKeepAction = { id ->
-                when (swipe) {
-                    SwipeOrigin.MEMORY -> viewModel.markKeep(id)
-                    SwipeOrigin.TIMELINE -> viewModel.markTimelineUnselected(id)
-                }
-            },
-            onDeleteAction = { id ->
-                when (swipe) {
-                    SwipeOrigin.MEMORY -> viewModel.markDelete(id)
-                    SwipeOrigin.TIMELINE -> viewModel.markTimelineSelected(id)
-                }
-            },
-            onFavoriteAction = viewModel::toggleFavorite,
+            onApply = { id, origin, action -> viewModel.applySwipe(id, origin, action) },
+            onUndo = { viewModel.undoSwipe() },
             onDismiss = { swipeOrigin = null }
+        )
+    }
+
+    if (showProfileEdit) {
+        ProfileEditDialog(
+            growth = state.growth,
+            onSave = { nickname, birthday ->
+                viewModel.updateProfile(nickname, birthday)
+                showProfileEdit = false
+            },
+            onDismiss = { showProfileEdit = false }
         )
     }
 
@@ -807,10 +867,11 @@ private fun HomeTabSwitcher(selected: HomeTab, onSelect: (HomeTab) -> Unit, modi
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
+                        .heightIn(min = 42.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (sel) MaterialTheme.colorScheme.primary else Color.Transparent)
-                        .clickable { onSelect(tab) },
+                        .clickable { onSelect(tab) }
+                        .padding(horizontal = 2.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -843,8 +904,8 @@ private fun CompactTopBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .height(48.dp)
-                .padding(start = 14.dp, end = 6.dp),
+                .heightIn(min = 48.dp)
+                .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -1174,84 +1235,103 @@ private fun CompactDashboardBar(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = modifier.fillMaxWidth()
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Box {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.clickable { expanded = true }
-                ) {
-                    Text(
-                        (yearFilter?.let { "${it}년" } ?: "전체") + " ▾",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
-                    )
-                }
-                DropdownMenu(
-                    expanded = expanded,
-                    onDismissRequest = { expanded = false },
-                    modifier = Modifier.heightIn(max = 380.dp)
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("전체 연도 · ${years.sumOf { yearCounts[it] ?: 0 }}장", maxLines = 1) },
-                        onClick = { expanded = false; onSelectYear(null) }
-                    )
-                    years.forEach { y ->
-                        DropdownMenuItem(
-                            text = { Text("${y}년 · ${yearCounts[y] ?: 0}장", maxLines = 1) },
-                            onClick = { expanded = false; onSelectYear(y) }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.clickable { expanded = true }
+                    ) {
+                        Text(
+                            (yearFilter?.let { "${it}년" } ?: "전체") + " ▾",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                         )
                     }
+                    DropdownMenu(
+                        expanded = expanded,
+                        onDismissRequest = { expanded = false },
+                        modifier = Modifier.heightIn(max = 380.dp)
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("전체 연도 · ${years.sumOf { yearCounts[it] ?: 0 }}장", maxLines = 1) },
+                            onClick = { expanded = false; onSelectYear(null) }
+                        )
+                        years.forEach { y ->
+                            DropdownMenuItem(
+                                text = { Text("${y}년 · ${yearCounts[y] ?: 0}장", maxLines = 1) },
+                                onClick = { expanded = false; onSelectYear(y) }
+                            )
+                        }
+                    }
                 }
-            }
-            Text(
-                statText,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = if (excludedCount > 0) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceVariant,
-                border = if (excludedCount > 0) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier.clickable(onClick = onOpenFolderExclude)
-            ) {
                 Text(
-                    if (excludedCount > 0) "🚫 제외 ${excludedCount}" else "🚫 폴더 제외",
-                    fontSize = 11.sp,
+                    statText,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
-                    color = if (excludedCount > 0) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
             }
-            if (onOpenPick != null && yearFilter != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.clickable { onOpenPick(yearFilter) }
+                    color = if (excludedCount > 0) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    border = if (excludedCount > 0) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenFolderExclude)
                 ) {
                     Text(
-                        "📚 ${yearFilter}년 500장",
+                        if (excludedCount > 0) "🚫 제외 ${excludedCount}" else "🚫 폴더 제외",
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = MaterialTheme.colorScheme.onSecondary,
+                        fontWeight = FontWeight.Bold,
+                        color = if (excludedCount > 0) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                     )
                 }
+                if (onOpenPick != null && yearFilter != null) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { onOpenPick(yearFilter) }
+                    ) {
+                        Text(
+                            "📚 ${yearFilter}년 500장",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
             }
         }
     }
@@ -1404,7 +1484,7 @@ private fun FolderExcludeDialog(
     }
 }
 
-/** 보기 크기 전환: 큰 1열 피드 / 2열 큰 카드 / 3열 모아보기 */
+/** 보기 크기 전환: 큰 1열 피드 / 2열 큰 카드 / 3열 모아보기 / 4열 모아보기 */
 @Composable
 private fun ViewSizeToggle(selected: ViewSize, onSelect: (ViewSize) -> Unit, modifier: Modifier = Modifier) {
     Surface(
@@ -1416,26 +1496,29 @@ private fun ViewSizeToggle(selected: ViewSize, onSelect: (ViewSize) -> Unit, mod
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp)
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             ViewSize.entries.forEach { size ->
                 val sel = size == selected
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(36.dp)
+                        .heightIn(min = 36.dp)
                         .clip(RoundedCornerShape(9.dp))
                         .background(if (sel) MaterialTheme.colorScheme.surface else Color.Transparent)
                         .then(if (sel) Modifier.border(1.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(9.dp)) else Modifier)
-                        .clickable { onSelect(size) },
+                        .clickable { onSelect(size) }
+                        .padding(horizontal = 2.dp, vertical = 7.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         size.shortLabel,
-                        fontSize = 12.sp,
+                        fontSize = if (ViewSize.entries.size >= 4) 11.sp else 12.sp,
                         fontWeight = if (sel) FontWeight.ExtraBold else FontWeight.Medium,
                         color = if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -1459,7 +1542,7 @@ private fun DeleteBottomBar(text: String, onClick: () -> Unit) {
                 onClick = onClick,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp),
+                    .heightIn(min = 52.dp),
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.error,
@@ -1470,6 +1553,86 @@ private fun DeleteBottomBar(text: String, onClick: () -> Unit) {
                     text,
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+/** v1.4.0 타임라인·달력 다중 선택 바 — 일괄 ⭐ 즐겨찾기 · 🙆 보관(남김) · 🗑 휴지통 */
+@Composable
+private fun TimelineSelectionBar(
+    count: Int,
+    bytes: Long,
+    onFavorite: () -> Unit,
+    onKeep: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = 12.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onFavorite,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp)
+                ) {
+                    Text(
+                        "⭐ 즐겨찾기",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onKeep,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp)
+                ) {
+                    Text(
+                        "🙆 보관(남김)",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Button(
+                onClick = onDelete,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                )
+            ) {
+                Text(
+                    "🗑 선택한 ${count}장 휴지통으로 · ${formatBytes(bytes)}",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1541,6 +1704,9 @@ private fun MemoryTabContent(
     yearCounts: Map<Int, Int>,
     yearTotal: Int,
     excludedCount: Int,
+    epikBucketCount: Int,
+    epikExcludedCount: Int,
+    moments: List<OnThisDayMoment>,
     multiCount: Int,
     singleCount: Int,
     keptCount: Int,
@@ -1555,7 +1721,10 @@ private fun MemoryTabContent(
     selectedDateKey: String?,
     onStepMonth: (Long) -> Unit,
     onSelectDate: (String?) -> Unit,
+    onOpenProfileEdit: () -> Unit,
+    onOpenMoment: (List<GalleryPhoto>, Long) -> Unit,
     onOpenCompare: (Long, Long) -> Unit,
+    onOpenCompareSideBySide: (Long) -> Unit,
     onOpenSwipe: () -> Unit,
     onOpenPick: (Int) -> Unit,
     onOpenFolderExclude: () -> Unit
@@ -1565,6 +1734,11 @@ private fun MemoryTabContent(
         Phase.ANALYZING -> "${yearTotal}장 · 분석 중 ${state.progressDone}/${state.progressTotal}"
         Phase.NEEDS_SCAN -> "${yearTotal}장 · 분석 전"
     }
+    val groupPhotoCount = remember(state.groups) {
+        state.groups.filter { it.photos.size > 1 }.sumOf { it.photos.size }
+    }
+    val progressPct = if (groupPhotoCount > 0) (keptCount * 100f / groupPhotoCount).roundToInt().coerceIn(0, 100) else 0
+    val today = LocalDate.now()
     // 달력에서 고른 날짜가 있으면 그 날 사진이 든 묶음만 보여 준다
     val sections = remember(state.groups, state.groupBasis, selectedDateKey) {
         val groups = if (selectedDateKey == null) state.groups else state.groups.mapNotNull { g ->
@@ -1588,6 +1762,30 @@ private fun MemoryTabContent(
             }
             item(key = "dashboard") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // v1.4.0 베베메모 스타일 대시보드: 성장 프로필 → 요약 지표 → 그해 오늘 → 연도/요약 바 → 달력
+                    GrowthProfileCard(
+                        growth = state.growth,
+                        today = today,
+                        onEdit = onOpenProfileEdit
+                    )
+                    SummaryMetricsCard(
+                        totalCount = yearTotal,
+                        deleteCount = deleteCount,
+                        deleteBytes = deleteBytes,
+                        progressPct = progressPct,
+                        keptInGroups = keptCount,
+                        groupPhotoCount = groupPhotoCount,
+                        excludedCount = excludedCount,
+                        epikExcludedCount = epikExcludedCount,
+                        epikBucketCount = epikBucketCount,
+                        onOpenFolderExclude = onOpenFolderExclude
+                    )
+                    OnThisDayCard(
+                        moments = moments,
+                        favoriteIds = state.favoriteIds,
+                        onOpen = onOpenMoment,
+                        onToggleFavorite = viewModel::toggleFavorite
+                    )
                     CompactDashboardBar(
                         yearFilter = state.yearFilter,
                         years = years,
@@ -1728,6 +1926,7 @@ private fun MemoryTabContent(
                         state = state,
                         columns = columns,
                         onOpen = { photoId -> onOpenCompare(group.photos.first().photo.id, photoId) },
+                        onCompareSideBySide = { onOpenCompareSideBySide(group.photos.first().photo.id) },
                         onToggleKeep = viewModel::toggleKeep,
                         onToggleFavorite = viewModel::toggleFavorite,
                         onKeepOnly = { photoId, ids -> viewModel.keepOnly(photoId, ids) },
@@ -1793,6 +1992,518 @@ private fun MemorySectionHeader(section: MemorySection) {
     }
 }
 
+// ── v1.4.0 베베메모 스타일 대시보드 구성 요소 ───────────────────────────
+
+/** 👶 아기·가족 성장 프로필 카드 — 애칭 + 오늘 기준 월령 배지 (생일 미설정이면 설정 칩) */
+@Composable
+private fun GrowthProfileCard(
+    growth: GrowthProfile,
+    today: LocalDate,
+    onEdit: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val age = remember(growth.birthday, today) { Growth.ageLabel(growth.birthday, today) }
+    val shape = RoundedCornerShape(20.dp)
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("👶", fontSize = 22.sp)
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    growth.displayName,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 16.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (age != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(shape = RoundedCornerShape(999.dp), color = SoftYellow) {
+                            Text(
+                                "🍼 $age",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color(0xFF5C4300),
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                        Text(
+                            growth.birthday?.let { "생일 $it" } ?: "",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onEdit)
+                    ) {
+                        Text(
+                            "🎂 생일 설정하고 월령 보기",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.width(6.dp))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(onClick = onEdit)
+            ) {
+                Text(
+                    "✎ 프로필",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetricTile(
+    title: String,
+    value: String,
+    sub: String,
+    modifier: Modifier = Modifier,
+    progress: Float? = null
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            title,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            value,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (progress != null) {
+            LinearProgressIndicator(
+                progress = { progress.coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(RoundedCornerShape(3.dp))
+            )
+        }
+        Text(
+            sub,
+            fontSize = 10.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/** 📊 요약 지표 바 — 전체 사진 · 정리 가능 용량 · 정리 진행률 · ✨EPIK/🚫폴더 제외 상태 */
+@Composable
+private fun SummaryMetricsCard(
+    totalCount: Int,
+    deleteCount: Int,
+    deleteBytes: Long,
+    progressPct: Int,
+    keptInGroups: Int,
+    groupPhotoCount: Int,
+    excludedCount: Int,
+    epikExcludedCount: Int,
+    epikBucketCount: Int,
+    onOpenFolderExclude: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MetricTile(
+                    title = "전체 사진",
+                    value = "${totalCount}장",
+                    sub = "제외 폴더 빼고",
+                    modifier = Modifier.weight(1f)
+                )
+                MetricTile(
+                    title = "정리 가능 용량",
+                    value = formatBytes(deleteBytes),
+                    sub = if (deleteCount > 0) "정리 대상 ${deleteCount}장" else "정리 대상 없음",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MetricTile(
+                    title = "정리 진행률",
+                    value = "${progressPct}%",
+                    sub = if (groupPhotoCount > 0) "남김 ${keptInGroups} / 묶음 사진 ${groupPhotoCount}장" else "분석 후 표시돼요",
+                    progress = progressPct / 100f,
+                    modifier = Modifier.weight(1f)
+                )
+                val epikExcluded = epikBucketCount > 0 && epikExcludedCount == epikBucketCount
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            if (excludedCount > 0) MaterialTheme.colorScheme.errorContainer
+                            else MaterialTheme.colorScheme.surfaceVariant
+                        )
+                        .clickable(onClick = onOpenFolderExclude)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        "제외 폴더",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (excludedCount > 0) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        when {
+                            epikExcluded -> "✨ EPIK 제외 중"
+                            epikBucketCount > 0 -> "EPIK 미제외 (${epikExcludedCount}/${epikBucketCount})"
+                            else -> "EPIK 폴더 없음"
+                        },
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (excludedCount > 0) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        if (excludedCount > 0) "🚫 폴더 ${excludedCount}개 제외" else "🚫 제외 없음",
+                        fontSize = 10.sp,
+                        color = if (excludedCount > 0) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (excludedCount > 0 || epikBucketCount > 0) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenFolderExclude),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (epikExcludedCount > 0) ExcludeChip("✨ EPIK 제외")
+                    if (excludedCount > 0) ExcludeChip("🚫 폴더 제외 ${excludedCount}")
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "탭해서 바꾸기 ›",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExcludeChip(text: String) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.errorContainer
+    ) {
+        Text(
+            text,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
+    }
+}
+
+/** 🕰️ 그해 오늘 — N년 전 같은 날(±1일) 사진을 가로 스크롤 미니 카드로 보여 준다 */
+@Composable
+private fun OnThisDayCard(
+    moments: List<OnThisDayMoment>,
+    favoriteIds: Set<Long>,
+    onOpen: (List<GalleryPhoto>, Long) -> Unit,
+    onToggleFavorite: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (moments.isEmpty()) return
+    val shape = RoundedCornerShape(20.dp)
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "🕰️ 그해 오늘",
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 15.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "${moments.sumOf { it.photos.size }}장의 추억",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                moments.forEach { moment ->
+                    items(moment.photos.take(12), key = { "otd-${it.id}" }) { photo ->
+                        MomentCard(
+                            moment = moment,
+                            photo = photo,
+                            favorite = photo.id in favoriteIds,
+                            onClick = { onOpen(moment.photos, photo.id) },
+                            onToggleFavorite = { onToggleFavorite(photo.id) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MomentCard(
+    moment: OnThisDayMoment,
+    photo: GalleryPhoto,
+    favorite: Boolean,
+    onClick: () -> Unit,
+    onToggleFavorite: () -> Unit
+) {
+    val shape = RoundedCornerShape(16.dp)
+    Box(
+        modifier = Modifier
+            .size(128.dp)
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        AsyncImage(
+            model = photo.uri,
+            contentDescription = photo.displayName,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(onClick = onClick)
+        )
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(54.dp)
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))))
+        )
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(6.dp)
+        ) {
+            Text(
+                moment.label,
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1
+            )
+            Text(
+                moment.dateLabel,
+                color = Color.White.copy(alpha = 0.85f),
+                fontSize = 9.sp,
+                maxLines = 1
+            )
+        }
+        RoundToggle(
+            label = if (favorite) "⭐" else "☆",
+            active = favorite,
+            activeColor = MaterialTheme.colorScheme.secondary,
+            size = 30.dp,
+            fontSize = 12,
+            onClick = onToggleFavorite,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(5.dp)
+        )
+    }
+}
+
+/** 👶 성장 프로필 편집 시트 — 애칭·생일(선택)을 직접 입력해 기기 로컬에 저장 */
+@Composable
+private fun ProfileEditDialog(
+    growth: GrowthProfile,
+    onSave: (String, String?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var nickname by remember(growth) { mutableStateOf(growth.nickname) }
+    var birthdayDigits by remember(growth) {
+        mutableStateOf(growth.birthday?.filter { it.isDigit() }?.take(8) ?: "")
+    }
+    var error by remember { mutableStateOf<String?>(null) }
+    val formatted = remember(birthdayDigits) { Growth.formatBirthdayDigits(birthdayDigits) }
+    val previewAge = remember(formatted) { Growth.ageLabel(Growth.parseDate(formatted), LocalDate.now()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("👶 성장 프로필") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    "입력한 정보는 이 기기 앱 내부에만 저장되고 외부로 나가지 않아요. 비워 두어도 괜찮아요.",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 16.sp
+                )
+                OutlinedTextField(
+                    value = nickname,
+                    onValueChange = { if (it.length <= 24) nickname = it },
+                    label = { Text("애칭") },
+                    placeholder = { Text(GrowthProfile.DEFAULT_NICKNAME) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = formatted,
+                    onValueChange = { v ->
+                        birthdayDigits = Growth.formatBirthdayDigits(v)
+                        error = null
+                    },
+                    label = { Text("생일 (선택)") },
+                    placeholder = { Text("예: 20240510") },
+                    singleLine = true,
+                    isError = error != null,
+                    supportingText = {
+                        Text(
+                            error ?: when {
+                                birthdayDigits.isBlank() -> "비워 두면 월령 배지를 표시하지 않아요."
+                                previewAge != null -> "오늘 기준 $previewAge"
+                                else -> "8자리 숫자로 입력해 주세요. (예: 20240510)"
+                            },
+                            fontSize = 11.sp
+                        )
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                val b = formatted.trim()
+                if (b.isEmpty()) {
+                    onSave(nickname, null)
+                } else {
+                    val parsed = Growth.parseDate(b)
+                    when {
+                        parsed == null -> error = "날짜 형식을 확인해 주세요. (예: 20240510)"
+                        parsed.isAfter(LocalDate.now()) -> error = "미래 날짜는 생일로 설정할 수 없어요."
+                        else -> onSave(nickname, parsed.toString())
+                    }
+                }
+            }) {
+                Text("저장", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("취소") }
+        }
+    )
+}
+
 // ── 그룹 카드 (추천 컷 크게 + 나머지 비교) ────────────────────────────────
 
 @Composable
@@ -1805,7 +2516,7 @@ private fun GroupChoiceChip(
     val shape = RoundedCornerShape(999.dp)
     Box(
         modifier = modifier
-            .height(36.dp)
+            .heightIn(min = 36.dp)
             .clip(shape)
             .background(
                 if (selected) MaterialTheme.colorScheme.primary
@@ -1815,7 +2526,8 @@ private fun GroupChoiceChip(
                 if (selected) Modifier
                 else Modifier.border(1.dp, MaterialTheme.colorScheme.outline, shape)
             )
-            .clickable(onClick = onClick),
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -1824,8 +2536,7 @@ private fun GroupChoiceChip(
             fontWeight = FontWeight.Bold,
             color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 4.dp)
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -1871,6 +2582,7 @@ private fun GroupCard(
     state: UiState,
     columns: Int,
     onOpen: (Long) -> Unit,
+    onCompareSideBySide: () -> Unit,
     onToggleKeep: (Long) -> Unit,
     onToggleFavorite: (Long) -> Unit,
     onKeepOnly: (Long, Set<Long>) -> Unit,
@@ -1998,17 +2710,39 @@ private fun GroupCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // v1.4.0 — 2~4장을 크게 나란히 비교하며 추천 이유를 보고 직접 고르기
+                val cmpShape = RoundedCornerShape(999.dp)
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 34.dp)
+                        .clip(cmpShape)
+                        .background(MaterialTheme.colorScheme.primaryContainer)
+                        .clickable(onClick = onCompareSideBySide)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        "⚖ 나란히 비교",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 val unlockShape = RoundedCornerShape(999.dp)
                 Row(
                     modifier = Modifier
-                        .height(34.dp)
+                        .heightIn(min = 34.dp)
                         .clip(unlockShape)
                         .border(1.dp, MaterialTheme.colorScheme.outline, unlockShape)
                         .clickable { onUngroup(ids) }
-                        .padding(horizontal = 12.dp),
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
@@ -2176,8 +2910,8 @@ private fun MemoryPhotoTile(
     modifier: Modifier = Modifier
 ) {
     val shape = RoundedCornerShape(if (columns == 1) 16.dp else if (columns == 2) 14.dp else 10.dp)
-    val btn: Dp = if (columns == 3) 28.dp else 36.dp
-    val pad: Dp = if (columns == 3) 4.dp else 7.dp
+    val btn: Dp = if (columns >= 4) 24.dp else if (columns == 3) 28.dp else 36.dp
+    val pad: Dp = if (columns >= 4) 3.dp else if (columns == 3) 4.dp else 7.dp
     Box(
         modifier = modifier
             .then(
@@ -2207,7 +2941,7 @@ private fun MemoryPhotoTile(
             active = favorite,
             activeColor = MaterialTheme.colorScheme.secondary,
             size = btn,
-            fontSize = if (columns == 3) 12 else 15,
+            fontSize = if (columns >= 4) 10 else if (columns == 3) 12 else 15,
             onClick = onToggleFavorite,
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -2250,15 +2984,23 @@ private fun TimelineScreen(
     onOpenPick: (Int) -> Unit,
     onOpenFolderExclude: () -> Unit
 ) {
-    val built = remember(photos) { Timeline.build(photos) }
+    val unit = state.timelineUnit
+    // v1.4.0 💬 메모 검색 — 성장 메모에 검색어가 들어간 사진만 보여 준다
+    var memoQuery by rememberSaveable { mutableStateOf("") }
+    val memoMatchIds = remember(state.notes, memoQuery) { PhotoNotesStore.searchIds(state.notes, memoQuery) }
+    val shownPhotos = remember(photos, memoQuery, memoMatchIds) {
+        if (memoQuery.isBlank()) photos else photos.filter { it.id in memoMatchIds }
+    }
+    // v1.4.0 🕒 일 / 월 / 연 묶기
+    val built = remember(shownPhotos, unit) { Timeline.buildGrouped(shownPhotos, unit) }
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
     val viewSize = state.viewSize
     val columns = viewSize.columns
 
-    // v1.3.1 통합 스크롤: 탭 · 대시보드/달력 · 도구 · 월 칩이 모두 그리드 안의 헤더라서
+    // v1.3.1 통합 스크롤: 탭 · 대시보드/달력 · 도구 · 메모 검색 · 월/연 점프 칩이 모두 그리드 안의 헤더라서
     // 스크롤하면 사진과 함께 위로 말려 올라간다. 📷 사진만 보기면 헤더를 아예 넣지 않는다.
-    val headerOffset = if (photoOnly) 0 else 3 + if (built.months.isNotEmpty()) 1 else 0
+    val headerOffset = if (photoOnly) 0 else 4 + if (built.months.isNotEmpty()) 1 else 0
     var activeMonth by remember { mutableStateOf("") }
 
     LaunchedEffect(built) {
@@ -2295,139 +3037,280 @@ private fun TimelineScreen(
     val statText = if (hasSelection) "선택 ${selectedInTimeline.size}장 · ${formatBytes(selectedBytes)} (${pct}%)"
     else "${yearTotal}장 · ✓로 정리 선택"
 
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(columns),
-        state = gridState,
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = hPad, end = hPad, top = 2.dp, bottom = 24.dp),
-        horizontalArrangement = Arrangement.spacedBy(if (columns == 3) 5.dp else 8.dp),
-        verticalArrangement = Arrangement.spacedBy(gap)
-    ) {
-        if (!photoOnly) {
-            item(key = "timeline-tabs", span = { GridItemSpan(maxLineSpan) }) {
-                HomeTabSwitcher(selected = selectedTab, onSelect = onSelectTab)
-            }
-            item(key = "timeline-dashboard", span = { GridItemSpan(maxLineSpan) }) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CompactDashboardBar(
-                        yearFilter = state.yearFilter,
-                        years = years,
-                        yearCounts = yearCounts,
-                        totalCount = yearTotal,
-                        statText = statText,
-                        excludedCount = excludedCount,
-                        onSelectYear = viewModel::setYearFilter,
-                        onOpenPick = onOpenPick,
-                        onOpenFolderExclude = onOpenFolderExclude
-                    )
-                    CalendarCard(
-                        calYear = calYear,
-                        calMonth = calMonth,
-                        counts = dayCounts,
-                        selectedDateKey = selectedDateKey,
-                        onStepMonth = onStepMonth,
-                        onSelectDate = onSelectDate
-                    )
-                }
-            }
-            item(key = "timeline-tools", span = { GridItemSpan(maxLineSpan) }) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ViewSizeToggle(selected = viewSize, onSelect = viewModel::setViewSize)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        ActionPill("🃏 큰 사진으로 하나씩", Modifier.weight(1f), onClick = onOpenSwipe)
+    // v1.4.0 길게 눌러 드래그 다중 선택 — 보이는 셀의 루트 좌표를 기록해 지나가는 셀을 선택한다
+    val cellBounds = remember { HashMap<Long, Rect>() }
+    var rootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    fun registerCell(id: Long, rect: Rect) {
+        val stale = cellBounds.filter { it.key != id && it.value == rect }.keys.toList()
+        for (k in stale) cellBounds.remove(k)
+        cellBounds[id] = rect
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { rootCoords = it }
+            .pointerInput(built, photos) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    // 길게 누르기(약 0.5초) 판정 — 그 전에 움직이거나 손을 떼면 일반 탭/스크롤로 넘긴다
+                    val held = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                        var still = true
+                        while (still) {
+                            val ev = awaitPointerEvent(PointerEventPass.Initial)
+                            val ch = ev.changes.firstOrNull { it.id == down.id }
+                            if (ch == null || !ch.pressed ||
+                                (ch.position - down.position).getDistance() > viewConfiguration.touchSlop
+                            ) still = false
+                        }
+                        false
                     }
-                    Text(
-                        if (columns == 1) "사진을 누르면 크게 보기 · 왼쪽 위 ☆ 즐겨찾기 · 오른쪽 위 ✓ 정리 대상"
-                        else "왼쪽 위 ☆ = ⭐ 즐겨찾기 · 오른쪽 위 ✓ = 정리 대상 · 사진을 누르면 크게 보기",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        lineHeight = 15.sp
-                    )
+                    if (held != null) return@awaitEachGesture
+                    val visited = HashSet<Long>()
+                    fun hit(position: Offset) {
+                        val rc = rootCoords ?: return
+                        val rootPos = rc.localToRoot(position)
+                        val id = cellBounds.entries.firstOrNull { it.value.contains(rootPos) }?.key ?: return
+                        if (visited.add(id)) viewModel.selectTimelineMany(listOf(id))
+                    }
+                    hit(down.position)
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                        hit(ch.position)
+                        ch.consume()
+                        if (!ch.pressed) break
+                    }
                 }
             }
-            if (built.months.isNotEmpty()) {
-                item(key = "timeline-months", span = { GridItemSpan(maxLineSpan) }) {
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(built.months, key = { it.monthKey }) { m ->
-                            FilterChip(
-                                selected = activeMonth == m.monthKey,
-                                onClick = {
-                                    activeMonth = m.monthKey
-                                    scope.launch { gridState.animateScrollToItem(m.firstIndex + headerOffset) }
-                                },
-                                label = {
+    ) {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(columns),
+            state = gridState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = hPad, end = hPad, top = 2.dp, bottom = 24.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (columns >= 3) 5.dp else 8.dp),
+            verticalArrangement = Arrangement.spacedBy(gap)
+        ) {
+            if (!photoOnly) {
+                item(key = "timeline-tabs", span = { GridItemSpan(maxLineSpan) }) {
+                    HomeTabSwitcher(selected = selectedTab, onSelect = onSelectTab)
+                }
+                item(key = "timeline-dashboard", span = { GridItemSpan(maxLineSpan) }) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CompactDashboardBar(
+                            yearFilter = state.yearFilter,
+                            years = years,
+                            yearCounts = yearCounts,
+                            totalCount = yearTotal,
+                            statText = statText,
+                            excludedCount = excludedCount,
+                            onSelectYear = viewModel::setYearFilter,
+                            onOpenPick = onOpenPick,
+                            onOpenFolderExclude = onOpenFolderExclude
+                        )
+                        CalendarCard(
+                            calYear = calYear,
+                            calMonth = calMonth,
+                            counts = dayCounts,
+                            selectedDateKey = selectedDateKey,
+                            onStepMonth = onStepMonth,
+                            onSelectDate = onSelectDate
+                        )
+                    }
+                }
+                item(key = "timeline-tools", span = { GridItemSpan(maxLineSpan) }) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ViewSizeToggle(selected = viewSize, onSelect = viewModel::setViewSize)
+                        // v1.4.0 — 일 / 월 / 연 묶기 단위 전환
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            TimelineUnit.entries.forEach { u ->
+                                val sel = unit == u
+                                val chipShape = RoundedCornerShape(999.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 36.dp)
+                                        .clip(chipShape)
+                                        .background(
+                                            if (sel) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.surfaceVariant
+                                        )
+                                        .then(
+                                            if (sel) Modifier
+                                            else Modifier.border(1.dp, MaterialTheme.colorScheme.outline, chipShape)
+                                        )
+                                        .clickable { viewModel.setTimelineUnit(u) }
+                                        .padding(horizontal = 4.dp, vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
                                     Text(
-                                        "${m.label} · ${m.count}장",
+                                        "${u.label} 보기",
                                         fontSize = 12.sp,
-                                        maxLines = 1
+                                        fontWeight = if (sel) FontWeight.ExtraBold else FontWeight.Medium,
+                                        color = if (sel) MaterialTheme.colorScheme.onPrimary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ActionPill("🃏 큰 사진으로 하나씩", Modifier.weight(1f), onClick = onOpenSwipe)
+                        }
+                        Text(
+                            if (columns == 1) "사진을 누르면 크게 보기 · 길게 누른 채 드래그하면 여러 장 선택"
+                            else "☆ 즐겨찾기 · ✓ 정리 대상 · 사진을 누르면 크게 보기 · 길게 누른 채 드래그하면 여러 장 선택",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            lineHeight = 15.sp
+                        )
+                    }
+                }
+                // v1.4.0 — 💬 성장 메모 검색
+                item(key = "timeline-search", span = { GridItemSpan(maxLineSpan) }) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        OutlinedTextField(
+                            value = memoQuery,
+                            onValueChange = { memoQuery = it.take(30) },
+                            placeholder = {
+                                Text(
+                                    "💬 메모로 사진 찾기",
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                            trailingIcon = {
+                                if (memoQuery.isNotEmpty()) {
+                                    IconButton(onClick = { memoQuery = "" }) {
+                                        Icon(Icons.Filled.Close, contentDescription = "검색 지우기")
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (memoQuery.isNotBlank()) {
+                            Text(
+                                "💬 '${memoQuery.trim()}' 메모가 있는 사진 ${shownPhotos.size}장",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                 }
-            }
-        }
-
-        if (photos.isEmpty()) {
-            item(key = "timeline-empty", span = { GridItemSpan(maxLineSpan) }) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text("🕒", fontSize = 34.sp)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        if (state.loadingGallery) "갤러리 불러오는 중…"
-                        else if (selectedDateKey != null) "${Timeline.dateTitleFromKey(selectedDateKey)}에는 사진이 없어요"
-                        else "표시할 사진이 없어요",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        if (selectedDateKey != null) "달력 아래 '전체 보기 ✕'를 누르면 전체 사진으로 돌아가요."
-                        else "앨범·연도·제외 폴더 설정을 바꾸면 다른 사진도 볼 수 있어요.",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
+                if (built.months.isNotEmpty()) {
+                    item(key = "timeline-months", span = { GridItemSpan(maxLineSpan) }) {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(built.months, key = { it.monthKey }) { m ->
+                                FilterChip(
+                                    selected = activeMonth == m.monthKey,
+                                    onClick = {
+                                        activeMonth = m.monthKey
+                                        scope.launch {
+                                            gridState.animateScrollToItem((m.firstIndex + headerOffset).coerceAtLeast(0))
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            "${m.label} · ${m.count}장",
+                                            fontSize = 12.sp,
+                                            maxLines = 1
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
             }
-        } else {
-            built.entries.forEach { entry ->
-                when (entry) {
-                    is Timeline.Entry.Header -> item(
-                        key = "h-${entry.dateKey}",
-                        span = { GridItemSpan(maxLineSpan) }
+
+            if (shownPhotos.isEmpty()) {
+                item(key = "timeline-empty", span = { GridItemSpan(maxLineSpan) }) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        TimelineDayHeader(
-                            header = entry,
-                            selectedIds = state.timelineSelectedIds,
-                            favoriteIds = state.favoriteIds,
-                            onToggleDay = { viewModel.toggleDaySelection(entry.photoIds) }
+                        Text("🕒", fontSize = 34.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            when {
+                                state.loadingGallery -> "갤러리 불러오는 중…"
+                                memoQuery.isNotBlank() -> "💬 '${memoQuery.trim()}' 메모가 있는 사진이 없어요"
+                                selectedDateKey != null -> "${Timeline.dateTitleFromKey(selectedDateKey)}에는 사진이 없어요"
+                                else -> "표시할 사진이 없어요"
+                            },
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            when {
+                                memoQuery.isNotBlank() -> "검색어를 지우거나 다른 메모 단어로 찾아보세요."
+                                selectedDateKey != null -> "달력 아래 '전체 보기 ✕'를 누르면 전체 사진으로 돌아가요."
+                                else -> "앨범·연도·제외 폴더 설정을 바꾸면 다른 사진도 볼 수 있어요."
+                            },
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
                         )
                     }
+                }
+            } else {
+                built.entries.forEach { entry ->
+                    when (entry) {
+                        is Timeline.Entry.Header -> item(
+                            key = "h-${entry.dateKey}",
+                            span = { GridItemSpan(maxLineSpan) }
+                        ) {
+                            TimelineDayHeader(
+                                header = entry,
+                                ageBadge = Growth.ageLabelAt(state.growth.birthday, entry.latestMs),
+                                selectedIds = state.timelineSelectedIds,
+                                favoriteIds = state.favoriteIds,
+                                onToggleDay = { viewModel.toggleDaySelection(entry.photoIds) }
+                            )
+                        }
 
-                    is Timeline.Entry.Photo -> item(key = "p-${entry.photo.id}") {
-                        TimelinePhotoCell(
-                            photo = entry.photo,
-                            selected = entry.photo.id in state.timelineSelectedIds && entry.photo.id !in state.favoriteIds,
-                            favorite = entry.photo.id in state.favoriteIds,
-                            viewSize = viewSize,
-                            onToggleSelect = { viewModel.toggleTimelineSelection(entry.photo.id) },
-                            onToggleFavorite = { viewModel.toggleFavorite(entry.photo.id) },
-                            onOpen = { onOpenPreview(entry.photo.id) }
-                        )
+                        is Timeline.Entry.Photo -> item(key = "p-${entry.photo.id}") {
+                            val pid = entry.photo.id
+                            val note = state.notes[pid]
+                            TimelinePhotoCell(
+                                photo = entry.photo,
+                                selected = pid in state.timelineSelectedIds && pid !in state.favoriteIds,
+                                favorite = pid in state.favoriteIds,
+                                important = note?.important == true,
+                                memo = note?.memo.orEmpty(),
+                                viewSize = viewSize,
+                                onToggleSelect = { viewModel.toggleTimelineSelection(pid) },
+                                onToggleFavorite = { viewModel.toggleFavorite(pid) },
+                                onOpen = { onOpenPreview(pid) },
+                                modifier = Modifier.onGloballyPositioned { c ->
+                                    registerCell(pid, c.boundsInRoot())
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -2440,11 +3323,12 @@ private fun ActionPill(text: String, modifier: Modifier = Modifier, onClick: () 
     val shape = RoundedCornerShape(12.dp)
     Box(
         modifier = modifier
-            .height(42.dp)
+            .heightIn(min = 42.dp)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .then(Modifier.border(1.dp, MaterialTheme.colorScheme.outline, shape))
-            .clickable(onClick = onClick),
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -2453,8 +3337,7 @@ private fun ActionPill(text: String, modifier: Modifier = Modifier, onClick: () 
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 4.dp)
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -2462,6 +3345,7 @@ private fun ActionPill(text: String, modifier: Modifier = Modifier, onClick: () 
 @Composable
 private fun TimelineDayHeader(
     header: Timeline.Entry.Header,
+    ageBadge: String?,
     selectedIds: Set<Long>,
     favoriteIds: Set<Long>,
     onToggleDay: () -> Unit
@@ -2478,14 +3362,35 @@ private fun TimelineDayHeader(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                header.title,
-                fontWeight = FontWeight.ExtraBold,
-                fontSize = 16.sp,
-                color = MaterialTheme.colorScheme.onBackground,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    header.title,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 16.sp,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                // v1.4.0 — 생일 설정 시 촬영일 기준 월령 배지
+                if (ageBadge != null) {
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = SoftYellow
+                    ) {
+                        Text(
+                            "🍼 $ageBadge",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color(0xFF5C4300),
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+            }
             Text(
                 buildString {
                     append("${header.count}장")
@@ -2506,7 +3411,8 @@ private fun TimelineDayHeader(
                 "⭐ 모두 보호 중",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
             )
         } else {
             Row(
@@ -2539,7 +3445,8 @@ private fun TimelineDayHeader(
                     fontWeight = FontWeight.Bold,
                     color = if (allSelected) MaterialTheme.colorScheme.onPrimary
                     else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
@@ -2551,16 +3458,20 @@ private fun TimelinePhotoCell(
     photo: GalleryPhoto,
     selected: Boolean,
     favorite: Boolean,
+    important: Boolean,
+    memo: String,
     viewSize: ViewSize,
     onToggleSelect: () -> Unit,
     onToggleFavorite: () -> Unit,
-    onOpen: () -> Unit
+    onOpen: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val feed = viewSize == ViewSize.FEED
+    val dense = viewSize.columns >= 3
     val shape = RoundedCornerShape(if (feed) 18.dp else if (viewSize == ViewSize.TWO) 14.dp else 10.dp)
-    val btn: Dp = if (feed) 38.dp else if (viewSize == ViewSize.TWO) 34.dp else 28.dp
+    val btn: Dp = if (feed) 38.dp else if (viewSize == ViewSize.TWO) 34.dp else if (viewSize == ViewSize.THREE) 28.dp else 24.dp
     val pad: Dp = if (feed) 8.dp else if (viewSize == ViewSize.TWO) 6.dp else 3.dp
-    Column(modifier = Modifier.fillMaxWidth()) {
+    Column(modifier = modifier.fillMaxWidth()) {
         Box(
             modifier = Modifier
                 .then(
@@ -2577,10 +3488,7 @@ private fun TimelinePhotoCell(
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerInput(photo.id) {
-                        detectTapGestures(
-                            onTap = { onOpen() },
-                            onLongPress = { onOpen() }
-                        )
+                        detectTapGestures(onTap = { onOpen() })
                     }
             )
 
@@ -2606,7 +3514,7 @@ private fun TimelinePhotoCell(
                 active = favorite,
                 activeColor = MaterialTheme.colorScheme.secondary,
                 size = btn,
-                fontSize = if (viewSize == ViewSize.THREE) 12 else 15,
+                fontSize = if (dense) 12 else 15,
                 onClick = onToggleFavorite,
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -2625,7 +3533,7 @@ private fun TimelinePhotoCell(
                     active = selected,
                     activeColor = MaterialTheme.colorScheme.primary,
                     size = btn,
-                    fontSize = if (viewSize == ViewSize.THREE) 13 else 15,
+                    fontSize = if (dense) 13 else 15,
                     onClick = onToggleSelect
                 )
             }
@@ -2637,44 +3545,105 @@ private fun TimelinePhotoCell(
                         .padding(pad)
                         .clip(RoundedCornerShape(999.dp))
                         .background(MaterialTheme.colorScheme.primary)
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                        .padding(horizontal = if (dense) 6.dp else 8.dp, vertical = 3.dp)
                 ) {
                     Text(
-                        "정리 대상",
+                        if (dense) "정리" else "정리 대상",
                         color = MaterialTheme.colorScheme.onPrimary,
-                        fontSize = if (viewSize == ViewSize.THREE) 9.sp else 11.sp,
+                        fontSize = if (dense) 9.sp else 11.sp,
                         fontWeight = FontWeight.ExtraBold,
                         maxLines = 1
                     )
                 }
             }
+
+            // v1.4.0 — ⭐ 중요 순간 · 💬 성장 메모 배지 (오른쪽 아래)
+            if (important || memo.isNotBlank()) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(pad),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    if (important) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(SoftYellow)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                if (dense) "⭐" else "⭐ 중요",
+                                color = Color(0xFF5C4300),
+                                fontSize = if (dense) 8.sp else 10.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                    if (memo.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.Black.copy(alpha = 0.55f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                "💬",
+                                color = Color.White,
+                                fontSize = if (dense) 8.sp else 10.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
         }
         if (feed) {
             Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(Modifier.weight(1f)) {
+            Column(modifier = Modifier.padding(horizontal = 4.dp)) {
+                Text(
+                    formatDate(photo.dateTakenMs),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    "${formatBytes(photo.sizeBytes)} · ${photo.bucketName}" +
+                        if (favorite) " · ⭐ 즐겨찾기(보호 중)" else "",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (memo.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
                     Text(
-                        formatDate(photo.dateTakenMs),
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        "${formatBytes(photo.sizeBytes)} · ${photo.bucketName}" +
-                            if (favorite) " · ⭐ 즐겨찾기(보호 중)" else "",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        "💬 $memo",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (important) {
+                    Text(
+                        "⭐ 중요 순간",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF8A6500),
+                        maxLines = 1
                     )
                 }
             }
         }
     }
 }
+
+// ── 📅 달력 탭 (월간 달력 + 날짜 탭 → 그 날 사진 큰 그리드) ──────────────────
 
 // ── 📅 달력 탭 (월간 달력 + 날짜 탭 → 그 날 사진 큰 그리드) ──────────────────
 
@@ -2737,7 +3706,7 @@ private fun CalendarTabScreen(
         state = gridState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = hPad, end = hPad, top = 2.dp, bottom = 24.dp),
-        horizontalArrangement = Arrangement.spacedBy(if (columns == 3) 5.dp else 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (columns >= 3) 5.dp else 8.dp),
         verticalArrangement = Arrangement.spacedBy(gap)
     ) {
         if (!photoOnly) {
@@ -2874,10 +3843,13 @@ private fun CalendarTabScreen(
             }
         } else {
             gridItems(shown, key = { "cal-${it.id}" }) { photo ->
+                val calNote = state.notes[photo.id]
                 TimelinePhotoCell(
                     photo = photo,
                     selected = photo.id in state.timelineSelectedIds && photo.id !in state.favoriteIds,
                     favorite = photo.id in state.favoriteIds,
+                    important = calNote?.important == true,
+                    memo = calNote?.memo.orEmpty(),
                     viewSize = state.viewSize,
                     onToggleSelect = { viewModel.toggleTimelineSelection(photo.id) },
                     onToggleFavorite = { viewModel.toggleFavorite(photo.id) },
@@ -2930,7 +3902,7 @@ private fun FavoritesScreen(
             top = 4.dp,
             bottom = 24.dp
         ),
-        horizontalArrangement = Arrangement.spacedBy(if (columns == 3) 5.dp else 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (columns >= 3) 5.dp else 8.dp),
         verticalArrangement = Arrangement.spacedBy(if (columns == 1) 12.dp else 8.dp)
     ) {
         if (!photoOnly) {
@@ -3047,7 +4019,7 @@ private fun FavoriteTile(
 ) {
     val feed = columns == 1
     val shape = RoundedCornerShape(if (feed) 18.dp else if (columns == 2) 14.dp else 10.dp)
-    val btn: Dp = if (feed) 38.dp else if (columns == 2) 34.dp else 28.dp
+    val btn: Dp = if (feed) 38.dp else if (columns == 2) 34.dp else if (columns >= 4) 24.dp else 28.dp
     val pad: Dp = if (feed) 8.dp else if (columns == 2) 6.dp else 3.dp
     Column(modifier = modifier.fillMaxWidth()) {
         Box(
@@ -3074,7 +4046,7 @@ private fun FavoriteTile(
                 active = true,
                 activeColor = MaterialTheme.colorScheme.secondary,
                 size = btn,
-                fontSize = if (columns == 3) 12 else 15,
+                fontSize = if (columns >= 4) 10 else if (columns == 3) 12 else 15,
                 onClick = onToggleFavorite,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -3102,7 +4074,7 @@ private fun FavoriteTile(
     }
 }
 
-// ── 전체 화면 타임라인 미리보기 (두 번 탭 확대 · 정리 대상 토글 · ⭐) ──────────
+// ── 전체 화면 타임라인 미리보기 (두 번 탭 확대 · 정리 대상 토글 · ⭐ · 💬 메모) ──────────
 
 @Composable
 private fun TimelinePreviewDialog(
@@ -3110,10 +4082,14 @@ private fun TimelinePreviewDialog(
     startPhotoId: Long,
     selectedIds: Set<Long>,
     favoriteIds: Set<Long>,
+    notes: Map<Long, PhotoNote>,
+    birthday: String?,
     allowSelect: Boolean,
     onDismiss: () -> Unit,
     onToggleSelect: (Long) -> Unit,
-    onToggleFavorite: (Long) -> Unit
+    onToggleFavorite: (Long) -> Unit,
+    onSaveNote: (Long, String) -> Unit,
+    onToggleImportant: (Long) -> Unit
 ) {
     if (photos.isEmpty()) return
     val startIndex = photos.indexOfFirst { it.id == startPhotoId }.coerceAtLeast(0)
@@ -3138,6 +4114,10 @@ private fun TimelinePreviewDialog(
                 val current = photos.getOrNull(pagerState.currentPage) ?: photos.first()
                 val favorite = current.id in favoriteIds
                 val selected = current.id in selectedIds
+                val note = notes[current.id] ?: PhotoNote.EMPTY
+                var memoDraft by remember(current.id) { mutableStateOf(note.memo) }
+                val ageBadge = remember(current.id, birthday) { Growth.ageLabelAt(birthday, current.dateTakenMs) }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3178,24 +4158,109 @@ private fun TimelinePreviewDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .heightIn(max = 340.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        formatDate(current.dateTakenMs),
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 16.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        "${formatBytes(current.sizeBytes)} · ${current.bucketName} · 두 번 탭하면 확대",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    formatDate(current.dateTakenMs),
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 15.sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (ageBadge != null) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Surface(shape = RoundedCornerShape(999.dp), color = SoftYellow) {
+                                        Text(
+                                            "🍼 $ageBadge",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = Color(0xFF5C4300),
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                "${formatBytes(current.sizeBytes)} · ${current.bucketName} · 두 번 탭하면 확대",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        // v1.4.0 — ⭐ 중요 순간 배지 토글
+                        val impShape = RoundedCornerShape(999.dp)
+                        Surface(
+                            shape = impShape,
+                            color = if (note.important) SoftYellow else MaterialTheme.colorScheme.surfaceVariant,
+                            border = if (note.important) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .clip(impShape)
+                                .clickable { onToggleImportant(current.id) }
+                        ) {
+                            Text(
+                                if (note.important) "⭐ 중요 순간 ✓" else "☆ 중요 순간",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = if (note.important) Color(0xFF5C4300) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+
+                    // v1.4.0 — 💬 짧은 성장 메모 (저장하면 타임라인 메모 검색에 잡힌다)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = memoDraft,
+                            onValueChange = { memoDraft = it.take(PhotoNotesStore.MAX_MEMO_LENGTH) },
+                            placeholder = {
+                                Text(
+                                    "💬 이 순간의 짧은 성장 메모",
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        val changed = memoDraft.trim() != note.memo
+                        Button(
+                            onClick = { onSaveNote(current.id, memoDraft) },
+                            enabled = changed,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text(
+                                "저장",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
                     if (favorite) {
                         Surface(
                             shape = RoundedCornerShape(14.dp),
@@ -3217,7 +4282,7 @@ private fun TimelinePreviewDialog(
                                 onClick = { onToggleSelect(current.id) },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(50.dp),
+                                    .heightIn(min = 50.dp),
                                 shape = RoundedCornerShape(14.dp)
                             ) {
                                 Text("정리 대상에서 빼기", fontWeight = FontWeight.Bold, fontSize = 15.sp)
@@ -3227,7 +4292,7 @@ private fun TimelinePreviewDialog(
                                 onClick = { onToggleSelect(current.id) },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(50.dp),
+                                    .heightIn(min = 50.dp),
                                 shape = RoundedCornerShape(14.dp)
                             ) {
                                 Text("이 사진 정리 대상에 추가", fontWeight = FontWeight.Bold, fontSize = 15.sp)
@@ -3247,9 +4312,8 @@ private fun SwipeReviewDialog(
     origin: SwipeOrigin,
     photos: List<GalleryPhoto>,
     state: UiState,
-    onKeepAction: (Long) -> Unit,
-    onDeleteAction: (Long) -> Unit,
-    onFavoriteAction: (Long) -> Unit,
+    onApply: (Long, SwipeOrigin, SwipeAction) -> Boolean,
+    onUndo: () -> Long?,
     onDismiss: () -> Unit
 ) {
     var index by remember { mutableStateOf(0) }
@@ -3257,29 +4321,41 @@ private fun SwipeReviewDialog(
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
     val thresholdPx = with(LocalDensity.current) { 84.dp.toPx() }
+    val undoStack = state.swipeUndo
+    val canUndo = undoStack.isNotEmpty()
 
-    fun decide(photo: GalleryPhoto, advance: () -> Unit) {
-        val favorite = photo.id in state.favoriteIds
+    fun performUndo() {
+        val undoneId = onUndo() ?: return
+        val pos = photos.indexOfFirst { it.id == undoneId }
+        if (pos >= 0) index = pos
+        offsetX = 0f
+        offsetY = 0f
+        hint = "↩ 마지막 결정을 되돌렸어요."
+    }
+
+    fun decide(photo: GalleryPhoto) {
         val ax = abs(offsetX)
         val ay = abs(offsetY)
+        val wasFavorite = photo.id in state.favoriteIds
         if (offsetY < -thresholdPx && ay > ax) {
             // 위: ⭐ 즐겨찾기 토글
-            onFavoriteAction(photo.id)
-            hint = if (favorite) "즐겨찾기를 해제했어요." else "⭐ 즐겨찾기에 추가했어요. 정리 대상에서 보호돼요."
-            advance()
+            if (onApply(photo.id, origin, SwipeAction.FAVORITE)) {
+                hint = if (wasFavorite) "즐겨찾기를 해제했어요." else "⭐ 즐겨찾기에 추가했어요. 정리 대상에서 보호돼요."
+                index++
+            }
         } else if (offsetX > thresholdPx) {
             // 오른쪽: 남김
-            onKeepAction(photo.id)
-            hint = "🙆 남길 사진으로 표시했어요."
-            advance()
+            if (onApply(photo.id, origin, SwipeAction.KEEP)) {
+                hint = "🙆 남길 사진으로 표시했어요."
+                index++
+            }
         } else if (offsetX < -thresholdPx) {
             // 왼쪽: 정리
-            if (favorite) {
-                hint = "⭐ 즐겨찾기 사진은 보호 중이에요. 별을 해제하면 정리할 수 있어요."
-            } else {
-                onDeleteAction(photo.id)
+            if (onApply(photo.id, origin, SwipeAction.DELETE)) {
                 hint = "🗑 정리 대상으로 표시했어요."
-                advance()
+                index++
+            } else {
+                hint = "⭐ 즐겨찾기 사진은 보호 중이에요. 별을 해제하면 정리할 수 있어요."
             }
         }
         offsetX = 0f
@@ -3322,6 +4398,28 @@ private fun SwipeReviewDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    // v1.4.0 — ↩ 실행 취소(Undo) 스택
+                    val undoShape = RoundedCornerShape(999.dp)
+                    Surface(
+                        shape = undoShape,
+                        color = if (canUndo) MaterialTheme.colorScheme.secondaryContainer
+                        else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .padding(start = 4.dp)
+                            .clip(undoShape)
+                            .clickable(enabled = canUndo) { performUndo() }
+                    ) {
+                        Text(
+                            if (canUndo) "↩ 취소 (${undoStack.size})" else "↩ 취소",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (canUndo) MaterialTheme.colorScheme.onSecondaryContainer
+                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
                 }
 
                 val photo = photos.getOrNull(index)
@@ -3359,7 +4457,7 @@ private fun SwipeReviewDialog(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                "정리 대상은 각 화면 아래 삭제 버튼을 누르면 안드로이드 확인창을 거쳐 한 번에 정리돼요.",
+                                "정리 대상은 각 화면 아래 삭제 버튼을 누르면 안드로이드 30일 휴지통으로 안전하게 옮겨요. 마음이 바뀌면 위의 ↩ 취소로 되돌릴 수 있어요.",
                                 fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center,
@@ -3404,8 +4502,7 @@ private fun SwipeReviewDialog(
                                             offsetY += drag.y
                                         },
                                         onDragEnd = {
-                                            val before = index
-                                            decide(photo) { index = before + 1 }
+                                            decide(photo)
                                         },
                                         onDragCancel = {
                                             offsetX = 0f
@@ -3479,12 +4576,11 @@ private fun SwipeReviewDialog(
                     ) {
                         Button(
                             onClick = {
-                                if (favorite) {
-                                    hint = "⭐ 즐겨찾기 사진은 보호 중이에요. 별을 해제하면 정리할 수 있어요."
-                                } else {
-                                    onDeleteAction(photo.id)
+                                if (onApply(photo.id, origin, SwipeAction.DELETE)) {
                                     hint = "🗑 정리 대상으로 표시했어요."
                                     index++
+                                } else {
+                                    hint = "⭐ 즐겨찾기 사진은 보호 중이에요. 별을 해제하면 정리할 수 있어요."
                                 }
                             },
                             modifier = Modifier
@@ -3501,8 +4597,10 @@ private fun SwipeReviewDialog(
                         }
                         Button(
                             onClick = {
-                                onFavoriteAction(photo.id)
-                                hint = if (favorite) "즐겨찾기를 해제했어요." else "⭐ 즐겨찾기에 추가했어요. 정리 대상에서 보호돼요."
+                                val wasFavorite = favorite
+                                if (onApply(photo.id, origin, SwipeAction.FAVORITE)) {
+                                    hint = if (wasFavorite) "즐겨찾기를 해제했어요." else "⭐ 즐겨찾기에 추가했어요. 정리 대상에서 보호돼요."
+                                }
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -3518,9 +4616,10 @@ private fun SwipeReviewDialog(
                         }
                         Button(
                             onClick = {
-                                onKeepAction(photo.id)
-                                hint = "🙆 남길 사진으로 표시했어요."
-                                index++
+                                if (onApply(photo.id, origin, SwipeAction.KEEP)) {
+                                    hint = "🙆 남길 사진으로 표시했어요."
+                                    index++
+                                }
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -3672,11 +4771,11 @@ private fun ModeButton(
     val fg = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
     Column(
         modifier = modifier
-            .height(64.dp)
+            .heightIn(min = 64.dp)
             .clip(shape)
             .background(bg)
             .clickable(onClick = onClick)
-            .padding(4.dp),
+            .padding(horizontal = 4.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
@@ -3951,7 +5050,7 @@ private fun StatPill(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-// ── 전체 화면 비교 다이얼로그 ───────────────────────────────────────────
+// ── 전체 화면 비교 다이얼로그 (v1.4.0: 나란히 비교 + 크게 확대 + 추천 이유) ──────────
 
 @Composable
 private fun CompareDialog(
@@ -3960,6 +5059,7 @@ private fun CompareDialog(
     keptIds: Set<Long>,
     favoriteIds: Set<Long>,
     mode: ShootMode,
+    initialSideBySide: Boolean,
     onDismiss: () -> Unit,
     onToggle: (Long) -> Unit,
     onKeepOnly: (Long, Set<Long>) -> Unit,
@@ -3967,7 +5067,9 @@ private fun CompareDialog(
 ) {
     val startIndex = group.photos.indexOfFirst { it.photo.id == startPhotoId }.coerceAtLeast(0)
     val pagerState = rememberPagerState(initialPage = startIndex) { group.photos.size }
+    val scope = rememberCoroutineScope()
     val groupIds = remember(group) { group.photoIds }
+    var sideBySide by remember { mutableStateOf(initialSideBySide) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -4000,107 +5102,317 @@ private fun CompareDialog(
                         Icon(Icons.Filled.Close, contentDescription = "닫기")
                     }
                     Text(
-                        "${pagerState.currentPage + 1} / ${group.photos.size}",
+                        if (sideBySide) "비슷한 사진 ${group.photos.size}장" else "${pagerState.currentPage + 1} / ${group.photos.size}",
                         fontWeight = FontWeight.Bold,
                         fontSize = 15.sp,
                         textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    RoundToggle(
-                        label = if (favorite) "⭐" else "☆",
-                        active = favorite,
-                        activeColor = MaterialTheme.colorScheme.secondary,
-                        size = 40.dp,
-                        fontSize = 17,
-                        onClick = { onToggleFavorite(current.photo.id) },
-                        modifier = Modifier.padding(end = 4.dp)
-                    )
-                }
-
-                HorizontalPager(
-                    state = pagerState,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                ) { page ->
-                    val p = group.photos[page]
-                    ZoomablePhoto(uri = p.photo.uri, contentDescription = p.photo.displayName)
-                }
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (isTop) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(SoftYellow)
-                                    .padding(horizontal = 10.dp, vertical = 5.dp)
-                            ) {
-                                Text("💛 추억 추천", color = Color(0xFF5C4300), fontWeight = FontWeight.ExtraBold, fontSize = 13.sp, maxLines = 1)
-                            }
-                            Spacer(Modifier.width(8.dp))
-                        }
+                    // v1.4.0 — 나란히 비교 ↔ 하나씩 크게 보기
+                    val toggleShape = RoundedCornerShape(999.dp)
+                    Surface(
+                        shape = toggleShape,
+                        color = if (sideBySide) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .padding(end = 4.dp)
+                            .clip(toggleShape)
+                            .clickable { sideBySide = !sideBySide }
+                    ) {
                         Text(
-                            PhotoScoring.memoryReasonLine(
-                                current.features,
-                                isSharpest(current, group.bestSharp, mode),
-                                isTop
-                            ),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            lineHeight = 17.sp,
-                            modifier = Modifier.weight(1f)
+                            if (sideBySide) "🔍 하나씩" else "⚖ 나란히",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (sideBySide) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                         )
                     }
-                    PhotoScoring.metrics(current.features, mode).forEach { m ->
-                        MetricBar(m)
+                    if (!sideBySide) {
+                        RoundToggle(
+                            label = if (favorite) "⭐" else "☆",
+                            active = favorite,
+                            activeColor = MaterialTheme.colorScheme.secondary,
+                            size = 40.dp,
+                            fontSize = 17,
+                            onClick = { onToggleFavorite(current.photo.id) },
+                            modifier = Modifier.padding(end = 4.dp)
+                        )
                     }
-                    Text(
-                        "${formatDate(current.photo.dateTakenMs)} · ${formatBytes(current.photo.sizeBytes)} · " +
-                            "${current.photo.bucketName} · 두 번 탭하면 확대",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                }
+
+                if (sideBySide) {
+                    val sidePhotos = if (group.photos.size <= 4) group.photos else group.photos.take(4)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (group.photos.size > 4) {
+                            Text(
+                                "추천 순 상위 4장을 나란히 보여요. 나머지 ${group.photos.size - 4}장은 '하나씩'에서 볼 수 있어요.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                lineHeight = 15.sp
+                            )
+                        }
+                        sidePhotos.chunked(2).forEach { row ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                row.forEach { sp ->
+                                    SideBySideTile(
+                                        scored = sp,
+                                        isTop = sp.photo.id == group.recommended.photo.id,
+                                        sharpest = isSharpest(sp, group.bestSharp, mode),
+                                        kept = sp.photo.id in keptIds || sp.photo.id in favoriteIds,
+                                        favorite = sp.photo.id in favoriteIds,
+                                        onOpenZoom = {
+                                            val idx = group.photos.indexOfFirst { it.photo.id == sp.photo.id }
+                                            sideBySide = false
+                                            scope.launch { pagerState.scrollToPage(idx.coerceAtLeast(0)) }
+                                        },
+                                        onToggleKeep = { onToggle(sp.photo.id) },
+                                        onToggleFavorite = { onToggleFavorite(sp.photo.id) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                if (row.size == 1) Spacer(Modifier.weight(1f))
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                    }
+                } else {
                     if (group.photos.size > 1) {
-                        Row(
+                        LazyRow(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                .padding(horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            if (favorite) {
-                                OutlinedButton(
-                                    onClick = { onToggleFavorite(current.photo.id) },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text("⭐ 즐겨찾기 해제", fontSize = 13.sp, maxLines = 1) }
-                            } else if (kept) {
-                                OutlinedButton(
-                                    onClick = { onToggle(current.photo.id) },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text("정리 대상으로 바꾸기", fontSize = 13.sp, maxLines = 1) }
-                            } else {
-                                Button(
-                                    onClick = { onToggle(current.photo.id) },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text("남길 사진으로 지정", fontSize = 13.sp, maxLines = 1) }
+                            itemsIndexed(group.photos, key = { _, sp -> "cmp-th-${sp.photo.id}" }) { idx, sp ->
+                                val sel = idx == pagerState.currentPage
+                                val ts = RoundedCornerShape(10.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .size(52.dp)
+                                        .clip(ts)
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .border(
+                                            if (sel) 2.dp else 1.dp,
+                                            if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                            ts
+                                        )
+                                        .clickable { scope.launch { pagerState.scrollToPage(idx) } }
+                                ) {
+                                    AsyncImage(
+                                        model = sp.photo.uri,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
                             }
-                            val nonFavKept = groupIds.count { it in keptIds && it !in favoriteIds }
-                            OutlinedButton(
-                                onClick = { onKeepOnly(current.photo.id, groupIds) },
-                                modifier = Modifier.weight(1f),
-                                enabled = !(kept && nonFavKept <= 1)
-                            ) { Text("이 사진만 남기기", fontSize = 13.sp, maxLines = 1) }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                    }
+
+                    HorizontalPager(
+                        state = pagerState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    ) { page ->
+                        val p = group.photos[page]
+                        ZoomablePhoto(uri = p.photo.uri, contentDescription = p.photo.displayName)
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (isTop) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(SoftYellow)
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text("💛 추억 추천", color = Color(0xFF5C4300), fontWeight = FontWeight.ExtraBold, fontSize = 13.sp, maxLines = 1)
+                                }
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text(
+                                PhotoScoring.memoryReasonLine(
+                                    current.features,
+                                    isSharpest(current, group.bestSharp, mode),
+                                    isTop
+                                ),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                lineHeight = 17.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        PhotoScoring.metrics(current.features, mode).forEach { m ->
+                            MetricBar(m)
+                        }
+                        Text(
+                            "${formatDate(current.photo.dateTakenMs)} · ${formatBytes(current.photo.sizeBytes)} · " +
+                                "${current.photo.bucketName} · 두 번 탭하면 확대",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (group.photos.size > 1) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (favorite) {
+                                    OutlinedButton(
+                                        onClick = { onToggleFavorite(current.photo.id) },
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("⭐ 즐겨찾기 해제", fontSize = 13.sp, maxLines = 1) }
+                                } else if (kept) {
+                                    OutlinedButton(
+                                        onClick = { onToggle(current.photo.id) },
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("정리 대상으로 바꾸기", fontSize = 13.sp, maxLines = 1) }
+                                } else {
+                                    Button(
+                                        onClick = { onToggle(current.photo.id) },
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("남길 사진으로 지정", fontSize = 13.sp, maxLines = 1) }
+                                }
+                                val nonFavKept = groupIds.count { it in keptIds && it !in favoriteIds }
+                                OutlinedButton(
+                                    onClick = { onKeepOnly(current.photo.id, groupIds) },
+                                    modifier = Modifier.weight(1f),
+                                    enabled = !(kept && nonFavKept <= 1)
+                                ) { Text("이 사진만 남기기", fontSize = 13.sp, maxLines = 1) }
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/** v1.4.0 나란히 비교 타일 — 큰 사진 + 추천 이유 배지 + 남김/즐겨찾기 직접 선택 */
+@Composable
+private fun SideBySideTile(
+    scored: ScoredPhoto,
+    isTop: Boolean,
+    sharpest: Boolean,
+    kept: Boolean,
+    favorite: Boolean,
+    onOpenZoom: () -> Unit,
+    onToggleKeep: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(16.dp)
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(3f / 4f)
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+        ) {
+            AsyncImage(
+                model = scored.photo.uri,
+                contentDescription = scored.photo.displayName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(onClick = onOpenZoom)
+            )
+            if (kept) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .border(
+                            2.5.dp,
+                            if (favorite) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                            shape
+                        )
+                )
+            }
+            if (isTop) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(SoftYellow)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text("💛 추천", color = Color(0xFF5C4300), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                }
+            }
+            RoundToggle(
+                label = if (favorite) "⭐" else "☆",
+                active = favorite,
+                activeColor = MaterialTheme.colorScheme.secondary,
+                size = 32.dp,
+                fontSize = 13,
+                onClick = onToggleFavorite,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp)
+            ) {
+                KeepStatePill(kept = kept, favorite = favorite, compact = true, onClick = onToggleKeep)
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+            ) {
+                Text("🔍 크게", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            }
+        }
+        // 베스트 컷 추천 이유 배지
+        Text(
+            PhotoScoring.memoryBadges(scored.features, sharpest, isTop).joinToString(" · "),
+            fontSize = 11.sp,
+            lineHeight = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            "${formatBytes(scored.photo.sizeBytes)} · ${scored.photo.bucketName}",
+            fontSize = 10.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -4641,8 +5953,8 @@ private fun PickTile(
     onClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(if (columns == 1) 16.dp else if (columns == 2) 12.dp else 8.dp)
-    val btn: Dp = if (columns == 3) 26.dp else 34.dp
-    val pad: Dp = if (columns == 3) 3.dp else 5.dp
+    val btn: Dp = if (columns >= 4) 22.dp else if (columns == 3) 26.dp else 34.dp
+    val pad: Dp = if (columns >= 4) 2.dp else if (columns == 3) 3.dp else 5.dp
     Box(
         modifier = Modifier
             .aspectRatio(if (columns == 1) 4f / 3f else 1f)
@@ -4670,7 +5982,7 @@ private fun PickTile(
             active = included,
             activeColor = MaterialTheme.colorScheme.primary,
             size = btn,
-            fontSize = if (columns == 3) 11 else 14,
+            fontSize = if (columns >= 3) 11 else 14,
             onClick = onClick,
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -4689,7 +6001,7 @@ private fun PickTile(
                 Text(
                     badge,
                     color = Color.White,
-                    fontSize = if (columns == 3) 9.sp else 11.sp,
+                    fontSize = if (columns >= 3) 9.sp else 11.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1
                 )

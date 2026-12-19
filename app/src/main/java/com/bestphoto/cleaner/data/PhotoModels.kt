@@ -119,11 +119,12 @@ enum class GroupBasis(val key: String, val label: String, val icon: String) {
     }
 }
 
-/** 사진 보기 크기: 1열 큰 피드 / 2열 큰 카드 / 3열 모아보기 */
+/** 사진 보기 크기: 1열 큰 피드 / 2열 큰 카드 / 3열 모아보기 / 4열 모아보기(v1.4.0) */
 enum class ViewSize(val key: String, val label: String, val shortLabel: String, val columns: Int) {
     FEED("feed", "1열 피드", "🖼 1열", 1),
     TWO("two", "2열 큰 카드", "▣ 2열", 2),
-    THREE("three", "3열 모아보기", "⊞ 3열", 3);
+    THREE("three", "3열 모아보기", "⊞ 3열", 3),
+    FOUR("four", "4열 모아보기", "▦ 4열", 4);
 
     companion object {
         fun fromKey(key: String?): ViewSize = entries.firstOrNull { it.key == key } ?: TWO
