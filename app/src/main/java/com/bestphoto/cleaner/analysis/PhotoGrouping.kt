@@ -39,12 +39,6 @@ data class ClusteredPhoto<T>(
  */
 object PhotoGrouping {
 
-    /** 기본 연사 창(참고용) — 실제 판정은 Sensitivity.burstWindowMs를 쓴다 */
-    const val BURST_WINDOW_MILLIS = 30_000L
-
-    /** 기본 같은 촬영 시간대 창(참고용) — 실제 판정은 Sensitivity.nearWindowMs를 쓴다 */
-    const val NEAR_TIME_WINDOW_MILLIS = 15 * 60_000L
-
     /** 연사로 이어진 클러스터의 최대 크기 (안전 상한) */
     const val MAX_CLUSTER_SIZE = 12
 

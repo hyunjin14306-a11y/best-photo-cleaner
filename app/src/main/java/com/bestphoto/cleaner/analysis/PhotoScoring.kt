@@ -1,5 +1,6 @@
 package com.bestphoto.cleaner.analysis
 
+import com.bestphoto.cleaner.data.PhotoGenre
 import com.bestphoto.cleaner.data.ShootMode
 
 /** 모드별 점수 계산 · 지표 · 추천 이유 배지 (순수 Kotlin, 테스트/자가 점검 가능) */
@@ -79,59 +80,6 @@ object PhotoScoring {
         )
     }
 
-    /**
-     * 사진 한 장의 추천 이유 배지. 예: "환하게 웃음 · 눈 뜸 · 가장 또렷함"
-     * @param bestSharp 이 그룹에서 가장 높은 선명도 값 (그룹 내 최고 컷 판별용)
-     */
-    fun badges(f: PhotoFeatures, mode: ShootMode, bestSharp: Float): List<String> {
-        val out = ArrayList<String>(4)
-        val s = sharp(f, mode)
-        val sharpest = s >= bestSharp - 0.0005f
-        val eye = f.eyeOpenAvg
-        val smile = f.smileAvg
-
-        when (mode) {
-            ShootMode.PERSON -> {
-                if (f.hasFace) {
-                    if (smile != null) {
-                        if (smile >= 0.75f) out.add("환하게 웃음")
-                        else if (smile >= 0.55f) out.add("웃는 표정")
-                    }
-                    if (eye != null) {
-                        if (eye >= 0.65f) out.add("눈 뜸")
-                        else if (eye < 0.40f) out.add("눈 감음")
-                    }
-                    if (f.faceCount >= 2) out.add("얼굴 ${f.faceCount}명")
-                } else {
-                    out.add("얼굴 미검출 · 피부톤 추정")
-                }
-                if (sharpest) out.add("가장 또렷함") else if (s >= 0.5f) out.add("또렷함")
-                if (f.expo >= 0.7f) out.add("밝기 균형")
-            }
-
-            ShootMode.GROUP -> {
-                if (eye != null && eye < 0.40f) out.add("일부 눈 감음")
-                if (smile != null && smile >= 0.50f) out.add("단체 미소")
-                if (f.faceCount >= 2) out.add("얼굴 ${f.faceCount}명")
-                if (sharpest) out.add("가장 또렷함") else if (s >= 0.5f) out.add("또렷함")
-                if (f.balance >= 0.55f) out.add("인물 노출 균형")
-                if (f.expoGroup >= 0.6f) out.add("클리핑 없음")
-            }
-
-            ShootMode.TRAVEL -> {
-                if (sharpest) out.add("가장 또렷함") else if (s >= 0.5f) out.add("또렷함")
-                if (f.colorfulness >= 0.45f) out.add("색감 우수")
-                if (f.thirds >= 0.5f) out.add("삼분할 구도")
-                if (f.expo >= 0.7f) out.add("밝기 균형")
-            }
-        }
-        if (out.isEmpty()) out.add("무난한 컷")
-        return out.take(4)
-    }
-
-    fun reasonLine(f: PhotoFeatures, mode: ShootMode, bestSharp: Float): String =
-        "추천 이유 · " + badges(f, mode, bestSharp).joinToString(" · ")
-
     // ── v1.2.0: '귀엽고 추억이 될 만한 컷' 추억 추천 점수와 감성 배지 ─────────────
 
     /** 선명도가 이 값보다 낮은 컷은 흔들림·초점 이탈로 보고 추천 점수를 깎는다 (v1.4.1) */
@@ -186,21 +134,44 @@ object PhotoScoring {
     fun warmScore(f: PhotoFeatures): Float = clamp01(0.55f * clamp01(f.warmth) + 0.45f * clamp01(f.colorfulness))
 
     /**
-     * 🎈 v1.6.0 나들이 세션 베스트 컷 점수 (0..100)
-     * 추억 점수([memorableScore])를 바탕으로 '밝게 나온 컷'을 살짝 더 챙긴다.
-     *  - 노출이 고르고 밝으면(≥0.70) 최대 +6점
-     *  - 어둡거나 날아간 컷(<0.50)은 최대 -10점
-     * 밝고 · 선명하고 · 귀엽게(얼굴·미소·눈맞춤·따뜻한 색감) 나온 사진이 위로 오게 한다.
+     * 🎈 v1.6.0/v1.7.0 추천 점수 (0..100) — 🧠 취향 학습 프로필과 🎨 장르 가중치를 함께 반영한다.
+     * 5축(밝기·선명도·얼굴/표정·따뜻한 색감·구도/안정)에 [genre] 기본 가중치(취향 학습 ±25% 보정)를 곱하고,
+     * 인물이 없으면 얼굴 축을 빼고 나머지 가중치를 다시 정규화한다.
+     *  - 흔들림·눈 감음·얼굴 잘림 감점은 memorableScore와 동일
+     *  - 노출이 고르고 밝으면(≥0.70) 최대 +6점 / 어둡거나 날아간 컷(<0.50)은 최대 -10점
      */
-    fun outingPickScore(f: PhotoFeatures): Float {
-        val base = memorableScore(f)
+    fun outingPickScore(
+        f: PhotoFeatures,
+        profile: TasteProfile = TasteProfile(),
+        genre: PhotoGenre = PhotoGenre.AUTO
+    ): Float {
+        val weights = TasteLearner.adjustedWeights(profile, genre.weights())
+        val a = TasteLearner.axes(f)
+        var sum = 0f
+        var wSum = 0f
+        for (i in 0 until TasteLearner.AXIS_COUNT) {
+            val w = if (i == TasteLearner.AXIS_FACE && !f.hasFace) 0f else weights.getOrElse(i) { 0f }
+            if (w <= 0f) continue
+            sum += w * a[i]
+            wSum += w
+        }
+        var total = clamp01(if (wSum > 0f) sum / wSum else 0f)
+        val crisp = a[TasteLearner.AXIS_SHARP]
+        if (crisp < BLUR_FLOOR) total *= 1f - 0.45f * ((BLUR_FLOOR - crisp) / BLUR_FLOOR)
+        if (f.hasFace) {
+            val eye = f.eyeOpenAvg
+            if (eye != null && eye < 0.40f) {
+                total *= 1f - 0.22f * ((0.40f - eye) / 0.40f).coerceIn(0f, 1f)
+            }
+            if (f.faceClipped > 0f) total *= 1f - 0.15f * clamp01(f.faceClipped)
+        }
         val expo = clamp01(f.expo)
         val adjust = when {
             expo >= 0.70f -> 6f * ((expo - 0.70f) / 0.30f)
             expo < 0.50f -> -10f * ((0.50f - expo) / 0.50f)
             else -> 0f
         }
-        return (base + adjust).coerceIn(0f, 100f)
+        return (100f * clamp01(total) + adjust).coerceIn(0f, 100f)
     }
 
     /**

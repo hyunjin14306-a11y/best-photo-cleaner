@@ -41,6 +41,7 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
     private val appContext: Context = context.applicationContext
     private var detector: FaceDetector? = null
 
+    @Synchronized
     private fun faceDetector(): FaceDetector {
         detector?.let { return it }
         val options = FaceDetectorOptions.Builder()
@@ -652,6 +653,7 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
         else -> v
     }
 
+    @Synchronized
     override fun close() {
         detector?.close()
         detector = null

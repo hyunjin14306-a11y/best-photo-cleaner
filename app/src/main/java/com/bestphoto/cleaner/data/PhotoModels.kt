@@ -122,11 +122,7 @@ enum class DatePeriod(val days: Int, val label: String) {
     D30(30, "최근 30일"),
     D90(90, "최근 90일"),
     Y1(365, "최근 1년"),
-    Y2(730, "최근 2년");
-
-    companion object {
-        fun fromDays(days: Int): DatePeriod = entries.firstOrNull { it.days == days } ?: ALL
-    }
+    Y2(730, "최근 2년")
 }
 
 /** 앨범(버킷) 요약 — 앨범 필터 드롭다운에 사용 */

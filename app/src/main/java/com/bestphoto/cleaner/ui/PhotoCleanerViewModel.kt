@@ -21,6 +21,8 @@ import com.bestphoto.cleaner.analysis.PhotoGrouping
 import com.bestphoto.cleaner.analysis.PhotoScoring
 import com.bestphoto.cleaner.analysis.PhotoSessions
 import com.bestphoto.cleaner.analysis.SelfCheck
+import com.bestphoto.cleaner.analysis.TasteLearner
+import com.bestphoto.cleaner.analysis.TasteProfile
 import com.bestphoto.cleaner.data.CachedFeature
 import com.bestphoto.cleaner.data.FeatureCacheStore
 import com.bestphoto.cleaner.data.GalleryPhoto
@@ -35,6 +37,7 @@ import com.bestphoto.cleaner.data.OutingStrength
 import com.bestphoto.cleaner.data.PhotoNote
 import com.bestphoto.cleaner.data.PhotoNotesStore
 import com.bestphoto.cleaner.data.PickCountPref
+import com.bestphoto.cleaner.data.PhotoGenre
 import com.bestphoto.cleaner.data.SafeDeletePolicy
 import com.bestphoto.cleaner.data.Sensitivity
 import com.bestphoto.cleaner.data.SessionStore
@@ -87,19 +90,15 @@ data class PhotoGroupUi(
     /** 📍 시간·장소별 세션 정보 (v1.5.0 · TIME_PLACE 묶음에서만 채워진다) */
     val sessionKey: String? = null,
     val sessionTitle: String? = null,
-    val sessionTimeLabel: String? = null,
-    val sessionPlaceLabel: String? = null,
     /** 🎈 v1.6.0 나들이 세션에서 여러 장 추천한 경우, photos 앞쪽 [recommendedCount]장이 추천 컷 */
     val recommendedCount: Int = 1,
     /** 🎈 v1.6.0 나들이·장소 세션 카드인지 (여러 장 추천 + 나머지 정리 후보 UI) */
     val isOutingSession: Boolean = false
 ) {
-    val isMulti: Boolean get() = photos.size > 1
     /** 그룹에서 가장 추천하는 '💛 추억 추천 컷' */
     val recommended: ScoredPhoto get() = photos.first()
     /** 🎈 추천 컷 목록 (나들이 세션은 여러 장, 정밀 모드는 1장) */
     val recommendedPhotos: List<ScoredPhoto> get() = photos.take(recommendedCount.coerceIn(1, photos.size))
-    val bestSharpPhoto: ScoredPhoto get() = photos.first()
     val photoIds: Set<Long> get() = photos.mapTo(HashSet()) { it.photo.id }
 }
 
@@ -186,6 +185,10 @@ data class UiState(
     val outingStrength: OutingStrength = OutingStrength.RELAXED,
     /** 🎈 v1.6.0 세션당 추천 컷 수 선택 (자동 / 1장 / 3장 / 5장) */
     val pickPref: PickCountPref = PickCountPref.AUTO,
+    /** 🎨 v1.7.0 장르별 가중치 프리셋 (자동 / 아기·인물 / 여행·풍경 / 행사·일상) */
+    val photoGenre: PhotoGenre = PhotoGenre.AUTO,
+    /** 🧠 v1.7.0 내 취향 학습 프로필 — 남김/정리 선택으로 누적된 5축 특성·보정 가중치 */
+    val tasteProfile: TasteProfile = TasteProfile(),
     /** 사진 보기 크기 (1열 피드 / 2열 큰 카드 / 3열 모아보기) */
     val viewSize: ViewSize = ViewSize.TWO,
     /** 지금 필터된 사진 중 기기 내부 캐시(feature cache)에 특징이 있는 장수 */
@@ -294,6 +297,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 groupingMode = GroupingMode.fromKey(saved.groupingMode),
                 outingStrength = OutingStrength.fromKey(saved.outingStrength),
                 pickPref = PickCountPref.fromKey(saved.pickPref),
+                photoGenre = PhotoGenre.fromKey(saved.photoGenre),
+                tasteProfile = saved.tasteProfile,
                 viewSize = ViewSize.fromKey(saved.viewSize),
                 timelineUnit = TimelineUnit.fromKey(saved.timelineUnit),
                 growth = profile,
@@ -397,7 +402,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             timelineUnit = st.timelineUnit.key,
             groupingMode = st.groupingMode.key,
             outingStrength = st.outingStrength.key,
-            pickPref = st.pickPref.key
+            pickPref = st.pickPref.key,
+            photoGenre = st.photoGenre.key,
+            tasteProfile = st.tasteProfile
         )
     }
 
@@ -591,6 +598,42 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         resetCustomKeptForRegroup()
         persistSession()
         if (_state.value.phase == Phase.RESULT) regroup()
+    }
+
+    /** 🎨 v1.7.0 장르 프리셋 전환 — 재스캔 없이 캐시 특징으로 즉시 재점수화·재추천한다 */
+    fun setPhotoGenre(genre: PhotoGenre) {
+        if (_state.value.photoGenre == genre) return
+        _state.update { it.copy(photoGenre = genre) }
+        resetCustomKeptForRegroup()
+        persistSession()
+        if (_state.value.phase == Phase.RESULT) regroup()
+    }
+
+    /** 🧠 v1.7.0 내 취향 학습 초기화 — 누적된 선택·가중치를 모두 지운다 */
+    fun resetTaste() {
+        if (_state.value.tasteProfile == TasteProfile()) return
+        _state.update { it.copy(tasteProfile = TasteLearner.reset()) }
+        persistSession()
+        if (_state.value.phase == Phase.RESULT) regroup()
+        setMessage("🧠 내 취향 학습을 초기화했어요.")
+    }
+
+    /** 선택한 사진들의 5축 특성을 취향 프로필에 누적한다 (특징 캐시가 있는 사진만) */
+    private fun recordTaste(ids: Collection<Long>, kept: Boolean) {
+        if (ids.isEmpty()) return
+        val byId = _state.value.allPhotos.associateBy { it.id }
+        var profile = _state.value.tasteProfile
+        var changed = false
+        for (id in ids.distinct()) {
+            val p = byId[id] ?: continue
+            val f = cachedFeatureOf(p) ?: continue
+            profile = TasteLearner.record(profile, f, kept)
+            changed = true
+        }
+        if (changed) {
+            _state.update { it.copy(tasteProfile = profile) }
+            persistSession()
+        }
     }
 
     /** 묶기 모드·강도·추천 개수가 바뀌면 사용자가 직접 바꿔 둔 남김을 새 추천으로 다시 계산한다 (⭐ 즐겨찾기는 항상 보호) */
@@ -844,25 +887,30 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val count: Int
     )
 
-    private data class SessionTag(
-        val key: String,
-        val title: String,
-        val timeLabel: String,
-        val placeLabel: String
-    )
+    private data class SessionTag(val key: String, val title: String)
 
-    private fun scoredOf(cp: ClusteredPhoto<GalleryPhoto>, mode: ShootMode, outing: Boolean): ScoredPhoto =
+    private fun scoredOf(
+        cp: ClusteredPhoto<GalleryPhoto>,
+        mode: ShootMode,
+        taste: TasteProfile,
+        genre: PhotoGenre
+    ): ScoredPhoto =
         ScoredPhoto(
             photo = cp.item,
             features = cp.features,
             score = PhotoScoring.score(cp.features, mode),
-            // 🎈 나들이 세션은 '밝고·선명하고·귀엽게 나온' 점수, 🎯 정밀 모드는 기존 추억 점수
-            memorable = if (outing) PhotoScoring.outingPickScore(cp.features) else PhotoScoring.memorableScore(cp.features),
+            // 🧠 취향 학습 + 🎨 장르 가중치가 반영된 추천 점수 (나들이·정밀 모드 공통)
+            memorable = PhotoScoring.outingPickScore(cp.features, taste, genre),
             mode = mode
         )
 
-    private fun singleGroupOf(cp: ClusteredPhoto<GalleryPhoto>, mode: ShootMode, outing: Boolean): PhotoGroupUi {
-        val sp = scoredOf(cp, mode, outing)
+    private fun singleGroupOf(
+        cp: ClusteredPhoto<GalleryPhoto>,
+        mode: ShootMode,
+        taste: TasteProfile,
+        genre: PhotoGenre
+    ): PhotoGroupUi {
+        val sp = scoredOf(cp, mode, taste, genre)
         return PhotoGroupUi(listOf(sp), PhotoScoring.sharp(cp.features, mode))
     }
 
@@ -876,7 +924,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         basis: GroupBasis = GroupBasis.TIME_PLACE,
         groupingMode: GroupingMode = GroupingMode.OUTING,
         outingStrength: OutingStrength = OutingStrength.RELAXED,
-        pickPref: PickCountPref = PickCountPref.AUTO
+        pickPref: PickCountPref = PickCountPref.AUTO,
+        taste: TasteProfile = TasteProfile(),
+        genre: PhotoGenre = PhotoGenre.AUTO
     ): GroupComputation {
         val items = ArrayList<ClusteredPhoto<GalleryPhoto>>(photos.size)
         for (p in photos) {
@@ -905,12 +955,12 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 // 🔓 그룹 풀기로 표시된 사진은 세션에서 빼 낱장 컷으로
                 val active = ArrayList<ClusteredPhoto<GalleryPhoto>>(s.items.size)
                 for (cp in s.items) {
-                    if (cp.item.id in ungrouped) groups.add(singleGroupOf(cp, mode, outing = true))
+                    if (cp.item.id in ungrouped) groups.add(singleGroupOf(cp, mode, taste, genre))
                     else active.add(cp)
                 }
                 // 최소 4장 미만 세션은 추천·정리 대상이 아닌 낱장 컷
                 if (active.size < OutingSessions.MIN_SESSION_PHOTOS) {
-                    for (cp in active) groups.add(singleGroupOf(cp, mode, outing = true))
+                    for (cp in active) groups.add(singleGroupOf(cp, mode, taste, genre))
                     continue
                 }
                 val k = OutingSessions.pickCount(pickPref, active.size)
@@ -918,13 +968,13 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     OutingPicker.Candidate(
                         item = cp.item.id,
                         timeMs = cp.timeMs,
-                        score = PhotoScoring.outingPickScore(cp.features),
+                        score = PhotoScoring.outingPickScore(cp.features, taste, genre),
                         dHash = cp.features.dHash,
                         colorGrid = cp.features.colorGrid
                     )
                 }
-                val pickIds = OutingPicker.pick(cands, k).mapTo(HashSet()) { cands[it].item }
-                val scored = active.map { cp -> scoredOf(cp, mode, outing = true) }
+                val pickIds = OutingPicker.pick(cands, k, genre.timeSpread).mapTo(HashSet()) { cands[it].item }
+                val scored = active.map { cp -> scoredOf(cp, mode, taste, genre) }
                 val picks = scored.filter { it.photo.id in pickIds }.sortedWith(scoreOrder)
                 val rest = scored.filter { it.photo.id !in pickIds }.sortedWith(scoreOrder)
                 kept.addAll(pickIds)
@@ -934,8 +984,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                         bestSharp = scored.maxOf { PhotoScoring.sharp(it.features, mode) },
                         sessionKey = s.key,
                         sessionTitle = s.title,
-                        sessionTimeLabel = s.timeLabel,
-                        sessionPlaceLabel = s.placeLabel,
                         recommendedCount = picks.size.coerceAtLeast(1),
                         isOutingSession = true
                     )
@@ -962,7 +1010,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 )
                 val out = ArrayList<Pair<List<ClusteredPhoto<GalleryPhoto>>, SessionTag?>>()
                 for (s in sessions) {
-                    val tag = SessionTag(s.key, s.title, s.timeLabel, s.placeLabel)
+                    val tag = SessionTag(s.key, s.title)
                     val cs = PhotoGrouping.clusterWithUngrouped(s.items, sens) { it.id in ungrouped }
                     for (c in cs) out.add(c to tag)
                 }
@@ -972,15 +1020,13 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 PhotoGrouping.clusterWithUngrouped(items, sens) { it.id in ungrouped }.map { it to null }
             }
         val scoredGroups = clusters.map { (cluster, tag) ->
-            val scored = cluster.map { cp -> scoredOf(cp, mode, outing = false) }.sortedWith(scoreOrder)
+            val scored = cluster.map { cp -> scoredOf(cp, mode, taste, genre) }.sortedWith(scoreOrder)
             val bestSharp = scored.maxOf { PhotoScoring.sharp(it.features, mode) }
             PhotoGroupUi(
                 scored,
                 bestSharp,
                 sessionKey = tag?.key,
-                sessionTitle = tag?.title,
-                sessionTimeLabel = tag?.timeLabel,
-                sessionPlaceLabel = tag?.placeLabel
+                sessionTitle = tag?.title
             )
         }
         val multi = scoredGroups.filter { it.photos.size > 1 }
@@ -1004,6 +1050,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val groupingMode = snapshot.groupingMode
         val outingStrength = snapshot.outingStrength
         val pickPref = snapshot.pickPref
+        val taste = snapshot.tasteProfile
+        val genre = snapshot.photoGenre
         val photos = snapshot.filteredPhotos
         val favorites = snapshot.favoriteIds
         val ungrouped = snapshot.ungroupedIds
@@ -1023,14 +1071,14 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         regroupJob = viewModelScope.launch {
             val features = withContext(Dispatchers.Default) { collectFeatures(photos) }
             val comp = withContext(Dispatchers.Default) {
-                computeGroups(photos, mode, sens, features, favorites, ungrouped, basis, groupingMode, outingStrength, pickPref)
+                computeGroups(photos, mode, sens, features, favorites, ungrouped, basis, groupingMode, outingStrength, pickPref, taste, genre)
             }
             var appliedPending = false
             _state.update { cur ->
                 when {
                     cur.mode != mode || cur.sensitivity != sens || cur.groupBasis != basis ||
                         cur.groupingMode != groupingMode || cur.outingStrength != outingStrength ||
-                        cur.pickPref != pickPref -> cur
+                        cur.pickPref != pickPref || cur.tasteProfile != taste || cur.photoGenre != genre -> cur
                     comp.count == 0 -> cur.copy(
                         phase = Phase.NEEDS_SCAN,
                         restoredCount = 0,
@@ -1067,7 +1115,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             }
             val now = _state.value
             if (now.phase == Phase.RESULT && now.mode == mode && now.sensitivity == sens && now.groupBasis == basis &&
-                now.groupingMode == groupingMode && now.outingStrength == outingStrength && now.pickPref == pickPref) {
+                now.groupingMode == groupingMode && now.outingStrength == outingStrength && now.pickPref == pickPref &&
+                now.tasteProfile == taste && now.photoGenre == genre) {
                 if (appliedPending) pendingRestoreKept = null
                 analysisDone = true
                 analysisInProgress = false
@@ -1089,12 +1138,14 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             setMessage("⭐ 즐겨찾기 사진은 보호 중이에요. 별을 해제하면 정리 대상으로 바꿀 수 있어요.")
             return
         }
+        val nowKept = photoId !in st.keptIds
         _state.update { cur ->
-            val kept = if (photoId in cur.keptIds) cur.keptIds - photoId else cur.keptIds + photoId
+            val kept = if (nowKept) cur.keptIds + photoId else cur.keptIds - photoId
             cur.copy(keptIds = kept)
         }
         keptCustomized = true
         persistSession()
+        recordTaste(listOf(photoId), kept = nowKept)
     }
 
     /** '이 사진만 남기기' / '💛 추천 컷만 남기기' — 그 그룹의 즐겨찾기는 함께 보호된다 */
@@ -1105,6 +1156,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
         keptCustomized = true
         persistSession()
+        recordTaste(listOf(photoId), kept = true)
+        recordTaste(groupPhotoIds.filter { it != photoId && it !in _state.value.favoriteIds }, kept = false)
     }
 
     /** '🙆 모두 남기기' — 그 그룹은 아무것도 정리하지 않는다 */
@@ -1125,7 +1178,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
         keptCustomized = true
         persistSession()
-        setMessage("💛 추천 컷 ${pickIds.count { it in groupPhotoIds }}장만 남기고 나머지 ${(groupPhotoIds.size - pickIds.count { it in groupPhotoIds }).coerceAtLeast(0)}장을 정리 후보로 골랐어요.")
+        val keepNow = pickIds.filterTo(HashSet()) { it in groupPhotoIds }
+        recordTaste(keepNow, kept = true)
+        recordTaste(groupPhotoIds.filter { it !in keepNow && it !in _state.value.favoriteIds }, kept = false)
+        setMessage("💛 추천 컷 ${keepNow.size}장만 남기고 나머지 ${(groupPhotoIds.size - keepNow.size).coerceAtLeast(0)}장을 정리 후보로 골랐어요.")
     }
 
     /** ⭐ 즐겨찾기 토글 — 추가하면 남김 + 타임라인 선택 해제(삭제 대상에서 자동 보호) */
@@ -1143,7 +1199,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 )
             }
         }
-        if (added) keptCustomized = true
+        if (added) {
+            keptCustomized = true
+            recordTaste(listOf(photoId), kept = true)
+        }
         persistSession()
         setMessage(if (added) "⭐ 즐겨찾기에 추가했어요. 정리 대상에서 자동 보호돼요." else "즐겨찾기를 해제했어요.")
     }
@@ -1155,20 +1214,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         persistSession()
         setMessage("🔓 비슷한 사진 묶음을 풀었어요. 낱장 컷으로 따로 보여요.")
         regroup()
-    }
-
-    private fun deleteTargets(st: UiState): List<GalleryPhoto> {
-        val out = ArrayList<GalleryPhoto>()
-        for (g in st.groups) {
-            if (g.photos.size <= 1) continue
-            val ids = MemoryRecommendation.deleteCandidates(g.photoIds, st.keptIds, st.favoriteIds)
-            if (ids.isEmpty()) continue
-            val idSet = ids.toSet()
-            for (p in g.photos) {
-                if (p.photo.id in idSet) out.add(p.photo)
-            }
-        }
-        return out
     }
 
     // ── 날짜별 타임라인 선택 ────────────────────────────────────────────
@@ -1236,6 +1281,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
         if (added > 0) {
             keptCustomized = true
+            recordTaste(ids.filter { it in _state.value.favoriteIds }, kept = true)
             persistSession()
             setMessage("⭐ ${added}장을 즐겨찾기에 추가했어요. 정리 대상에서 보호돼요.")
         }
@@ -1253,46 +1299,11 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
         keptCustomized = true
         persistSession()
+        recordTaste(set, kept = true)
         setMessage("🙆 ${set.size}장을 보관(남김)으로 표시했어요.")
     }
 
     // ── 🃏 스와이프 정리 모드용: 한 장 단위 남김/정리/즐겨찾기 ──────────────
-
-    /** 스와이프 '남김' (추억 추천 묶음) */
-    fun markKeep(photoId: Long) {
-        _state.update { st -> st.copy(keptIds = st.keptIds + photoId) }
-        keptCustomized = true
-        persistSession()
-    }
-
-    /** 스와이프 '정리' (추억 추천 묶음) — 즐겨찾기는 보호 */
-    fun markDelete(photoId: Long) {
-        val st = _state.value
-        if (photoId in st.favoriteIds) {
-            setMessage("⭐ 즐겨찾기 사진은 보호 중이라 정리 대상으로 바꿀 수 없어요.")
-            return
-        }
-        _state.update { cur -> cur.copy(keptIds = cur.keptIds - photoId) }
-        keptCustomized = true
-        persistSession()
-    }
-
-    /** 스와이프 '정리 대상' (타임라인) — 즐겨찾기는 보호 */
-    fun markTimelineSelected(photoId: Long) {
-        val st = _state.value
-        if (photoId in st.favoriteIds) {
-            setMessage("⭐ 즐겨찾기 사진은 보호 중이라 정리 대상에서 빠져요.")
-            return
-        }
-        _state.update { cur -> cur.copy(timelineSelectedIds = cur.timelineSelectedIds + photoId) }
-        persistSession()
-    }
-
-    /** 스와이프 '남김' (타임라인) */
-    fun markTimelineUnselected(photoId: Long) {
-        _state.update { cur -> cur.copy(timelineSelectedIds = cur.timelineSelectedIds - photoId) }
-        persistSession()
-    }
 
     // ── 🃏 스와이프 정리 모드 v1.4.0: 실행 취소(Undo) 스택 ─────────────────────
 
@@ -1318,6 +1329,11 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
         keptCustomized = true
         persistSession()
+        when (action) {
+            SwipeAction.KEEP -> recordTaste(listOf(photoId), kept = true)
+            SwipeAction.DELETE -> recordTaste(listOf(photoId), kept = false)
+            SwipeAction.FAVORITE -> if (photoId !in snap.favoriteIds) recordTaste(listOf(photoId), kept = true)
+        }
         return true
     }
 
@@ -1345,29 +1361,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     }
 
     // ── 실제 삭제 (Android 11+ 공식 MediaStore 삭제 API + 이하 버전 호환) ───────
-
-    /** 추억 추천 탭: 그룹에서 '정리'로 남은 사진 일괄 삭제 (즐겨찾기 제외) */
-    fun startDelete() {
-        val targets = deleteTargets(_state.value)
-        if (targets.isEmpty()) {
-            setMessage("지울 사진이 없습니다.")
-            return
-        }
-        startDeleteTargets(targets, DeleteOrigin.MEMORY)
-    }
-
-    /** 날짜별 타임라인 탭: 체크한 사진만 골라서 삭제 (즐겨찾기 제외) */
-    fun startTimelineDelete() {
-        val st = _state.value
-        val targets = st.allPhotos.filter {
-            it.id in st.timelineSelectedIds && it.id !in st.favoriteIds && it.bucketName !in st.excludedBuckets
-        }
-        if (targets.isEmpty()) {
-            setMessage("정리할 사진을 먼저 체크해 주세요.")
-            return
-        }
-        startDeleteTargets(targets, DeleteOrigin.TIMELINE)
-    }
 
     /**
      * 🧐 v1.5.0 삭제 전 최종 검토 시트에서 확정한 id만 휴지통으로 보낸다.
@@ -1601,6 +1594,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             return
         }
         val idSet = ids.toSet()
+        // 실제로 정리된 사진을 취향 학습에 '정리' 선택으로 누적한다 (특징 캐시를 지우기 전에)
+        recordTaste(ids, kept = false)
         synchronized(cacheLock) {
             for (id in idSet) {
                 featureCache.remove(id)
@@ -1706,14 +1701,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     }
 
     // ── 📚 1년 베스트 앨범 폴더로 모아 담기 (Pictures/베스트앨범_{연도}/) ──────────
-
-    /**
-     * 해당 연도의 ⭐ 즐겨찾기 + 💛 남긴 베스트 컷을 Pictures/베스트앨범_{연도}/ 폴더로 원본 화질 그대로 복사한다.
-     * 원본은 건드리지 않으며, 이미 같은 이름·크기로 담긴 사진은 건너뛴다.
-     */
-    fun startYearExport(year: Int, photos: List<GalleryPhoto>) {
-        startAlbumExport(tag = "year-$year", year = year, photos = photos, folder = YearAlbumExporter.folderName(year))
-    }
 
     /** 📚 {연도}년 500장(300장) 앨범 추천 → Pictures/베스트앨범_{연도}_{장수}/ 폴더로 원본 화질 복사 */
     fun startPickExport(year: Int, limit: Int, photos: List<GalleryPhoto>) {
@@ -1833,9 +1820,5 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) ==
                 PackageManager.PERMISSION_GRANTED
         }
-
-        /** 위치 권한을 요청해야 하는지 (Android 10+ 이고 아직 허용되지 않았을 때) */
-        fun needsLocationPermission(context: Context): Boolean =
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasLocationPermission(context)
     }
 }

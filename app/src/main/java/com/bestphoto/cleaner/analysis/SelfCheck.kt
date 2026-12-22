@@ -14,6 +14,7 @@ import com.bestphoto.cleaner.data.OutingStrength
 import com.bestphoto.cleaner.data.PersistedSession
 import com.bestphoto.cleaner.data.PhotoNote
 import com.bestphoto.cleaner.data.PhotoNotesStore
+import com.bestphoto.cleaner.data.PhotoGenre
 import com.bestphoto.cleaner.data.PickCountPref
 import com.bestphoto.cleaner.data.SafeDeletePolicy
 import com.bestphoto.cleaner.data.Sensitivity
@@ -1200,8 +1201,225 @@ object SelfCheck {
             )
         }
 
+        // 44) 🧠 v1.7.0 내 취향 학습 — 5건부터 ±25% 클램프 보정 · 점수 반영 · 초기화
+        run {
+            val base = TasteLearner.BASE_WEIGHTS.copyOf()
+            val keepF = baseFeatures(
+                hasFace = true, sharp = 0.85f, smileAvg = 0.90f, eyeOpenAvg = 0.92f,
+                faceFacingFront = 0.9f, faceAreaRatio = 0.16f, warmth = 0.9f,
+                colorfulness = 0.85f, thirds = 0.8f
+            ).copy(expo = 0.92f)
+            val delF = baseFeatures(
+                hasFace = true, sharp = 0.2f, smileAvg = 0.1f, eyeOpenAvg = 0.15f,
+                faceFacingFront = 0.2f, faceAreaRatio = 0.03f, warmth = 0.1f,
+                colorfulness = 0.1f, thirds = 0.9f
+            ).copy(expo = 0.2f)
+            var prof = TasteProfile()
+            prof = TasteLearner.record(prof, keepF, true)
+            prof = TasteLearner.record(prof, keepF, true)
+            prof = TasteLearner.record(prof, delF, false)
+            prof = TasteLearner.record(prof, delF, false)
+            val beforeOk = prof.learnedCount == 4 && !prof.active &&
+                TasteLearner.adjustedWeights(prof, base).contentEquals(base) && prof.weights.size == 5 &&
+                (0 until 5).all { kotlin.math.abs(prof.weights[it] - base[it]) < 0.0001f }
+            prof = TasteLearner.record(prof, keepF, true)
+            val w = TasteLearner.adjustedWeights(prof, base)
+            val sumOk = kotlin.math.abs(w.sum() - 1f) < 0.0005f && w.size == 5
+            val clampOk = (0 until 5).all {
+                val ratio = w[it] / base[it]
+                ratio >= 1f - TasteLearner.MAX_ADJUST - 0.0005f && ratio <= 1f + TasteLearner.MAX_ADJUST + 0.0005f
+            } && prof.weights.size == 5 && (0 until 5).all {
+                kotlin.math.abs(prof.weights[it] / base[it] - 1f) <= TasteLearner.MAX_ADJUST + 0.0005f
+            }
+            val tiltOk = w[TasteLearner.AXIS_FACE] > base[TasteLearner.AXIS_FACE] &&
+                w[TasteLearner.AXIS_WARM] > base[TasteLearner.AXIS_WARM]
+            val neutral = TasteProfile()
+            val testKeep = baseFeatures(
+                hasFace = true, sharp = 0.5f, smileAvg = 0.85f, eyeOpenAvg = 0.9f,
+                faceAreaRatio = 0.16f, warmth = 0.9f, colorfulness = 0.9f, thirds = 0.2f
+            ).copy(expo = 0.95f)
+            val s0 = PhotoScoring.outingPickScore(testKeep, neutral)
+            val s1 = PhotoScoring.outingPickScore(testKeep, prof)
+            val d0 = PhotoScoring.outingPickScore(delF, neutral)
+            val d1 = PhotoScoring.outingPickScore(delF, prof)
+            val scoreOk = s1 > s0 + 0.2f && d1 < d0 && s1 in 0f..100f && d1 in 0f..100f
+            val reset = TasteLearner.reset()
+            val resetOk = reset.learnedCount == 0 && !reset.active && reset.weights.isEmpty() &&
+                PhotoScoring.outingPickScore(testKeep, reset) == s0
+            val ok = beforeOk && sumOk && clampOk && tiltOk && scoreOk && resetOk
+            results.add(
+                Result(
+                    "🧠 내 취향 학습: 5건부터 ±25% 보정·점수 반영·초기화(v1.7.0)",
+                    ok,
+                    "4건까지 미보정=$beforeOk · 5건째 보정 합1/±25%=$sumOk/$clampOk · 얼굴·따뜻함 가중↑=$tiltOk · 점수 ${fmt(s0)}→${fmt(s1)} / 정리컷 ${fmt(d0)}→${fmt(d1)} · 초기화=$resetOk"
+                )
+            )
+        }
+
+        // 45) ✂️ v1.7.0 Auto-Cull 예산 선정 — ⭐ 즐겨찾기 무조건 보호 · 남길 N장 · 확보 용량 · 포함/제외 토글
+        run {
+            val cands = (1..10).map { i ->
+                AutoCull.Candidate(id = i.toLong(), sizeBytes = i * 1_000_000L, score = 100f - i, favorite = i == 2 || i == 9)
+            }
+            val p5 = AutoCull.plan(cands, AutoCull.Budget.TOP5)
+            val expectKeep = setOf(1L, 2L, 3L, 4L, 9L)
+            val expectDel = listOf(5L, 6L, 7L, 8L, 10L)
+            val keepOk = p5.keepIds == expectKeep && p5.deleteIds == expectDel && p5.budget == 5
+            val bytesOk = p5.savedBytes == expectDel.sumOf { it * 1_000_000L } &&
+                p5.savedBytes == AutoCull.savedBytes(cands, p5.deleteIds)
+            val favOk = p5.deleteIds.none { it == 2L || it == 9L } && AutoCull.toggle(cands, p5, 2L) == p5
+            val t1 = AutoCull.toggle(cands, p5, 1L)
+            val toggleOk = 1L !in t1.keepIds && 1L in t1.deleteIds &&
+                t1.savedBytes == p5.savedBytes + 1_000_000L
+            val t1Back = AutoCull.toggle(cands, t1, 1L)
+            val backOk = t1Back.keepIds == p5.keepIds && t1Back.savedBytes == p5.savedBytes
+            val pct = AutoCull.plan(cands, AutoCull.Budget.PERCENT20)
+            val pctOk = pct.budget == 2 && pct.keepIds == setOf(2L, 9L) && pct.deleteIds.size == 8 &&
+                pct.keepIds == expectKeep.intersect(setOf(2L, 9L))
+            val p3 = AutoCull.plan(cands, AutoCull.Budget.TOP3)
+            val top3Ok = p3.keepIds == setOf(1L, 2L, 9L) && p3.deleteIds.size == 7
+            val small = AutoCull.plan(cands.take(2), AutoCull.Budget.TOP3)
+            val edgeOk = small.keepIds.size == 2 && small.deleteIds.isEmpty() && small.savedBytes == 0L &&
+                AutoCull.plan(emptyList(), AutoCull.Budget.TOP10) == AutoCull.Plan(emptySet(), emptyList(), 0L, 0) &&
+                AutoCull.budgetCount(AutoCull.Budget.PERCENT20, 0) == 0 &&
+                AutoCull.budgetCount(AutoCull.Budget.TOP20, 4) == 4
+            val ok = keepOk && bytesOk && favOk && toggleOk && backOk && pctOk && top3Ok && edgeOk
+            results.add(
+                Result(
+                    "✂️ Auto-Cull 예산 선정: 즐겨찾기 보호·N장·확보 용량·토글(v1.7.0)",
+                    ok,
+                    "상위 5장 → 남김 ${p5.keepIds.sorted()} / 정리 ${p5.deleteIds} · 확보 ${formatMb(p5.savedBytes)}MB · 즐겨찾기 보호=$favOk · 토글 $toggleOk/되돌림=$backOk · 20%=${pct.budget}장→남김 ${pct.keepIds} · 3장=${p3.keepIds.sorted()} · 경계=$edgeOk"
+                )
+            )
+        }
+
+        // 46) 🎨 v1.7.0 PhotoGenre 장르 프리셋 — 가중치 합 1 · 장르별 차이 · 재점수화 반영
+        run {
+            val sumsOk = PhotoGenre.entries.all { g -> g.weights().size == 5 && kotlin.math.abs(g.weights().sum() - 1f) < 0.0005f }
+            val keysOk = PhotoGenre.fromKey(null) == PhotoGenre.AUTO && PhotoGenre.fromKey("baby") == PhotoGenre.BABY &&
+                PhotoGenre.fromKey("travel") == PhotoGenre.TRAVEL && PhotoGenre.fromKey("event") == PhotoGenre.EVENT &&
+                PhotoGenre.entries.size == 4
+            val diffOk = PhotoGenre.BABY.wFace > PhotoGenre.AUTO.wFace &&
+                PhotoGenre.TRAVEL.wWarm > PhotoGenre.AUTO.wWarm &&
+                PhotoGenre.TRAVEL.wFace < PhotoGenre.AUTO.wFace &&
+                PhotoGenre.TRAVEL.wSharp > PhotoGenre.AUTO.wSharp &&
+                PhotoGenre.EVENT.wComp > PhotoGenre.AUTO.wComp &&
+                PhotoGenre.EVENT.timeSpread > PhotoGenre.AUTO.timeSpread
+            val babyShot = baseFeatures(
+                hasFace = true, sharp = 0.5f, smileAvg = 0.95f, eyeOpenAvg = 0.95f,
+                faceFacingFront = 0.95f, faceAreaRatio = 0.2f, warmth = 0.85f,
+                colorfulness = 0.5f, thirds = 0.5f
+            ).copy(expo = 0.7f)
+            val scene = baseFeatures(
+                hasFace = false, sharp = 0.95f, warmth = 0.6f, colorfulness = 0.65f, thirds = 0.3f
+            ).copy(expo = 0.95f)
+            val babyBest = PhotoScoring.outingPickScore(babyShot, TasteProfile(), PhotoGenre.BABY)
+            val babyTravel = PhotoScoring.outingPickScore(babyShot, TasteProfile(), PhotoGenre.TRAVEL)
+            val sceneTravel = PhotoScoring.outingPickScore(scene, TasteProfile(), PhotoGenre.TRAVEL)
+            val sceneBaby = PhotoScoring.outingPickScore(scene, TasteProfile(), PhotoGenre.BABY)
+            val rescoreOk = babyBest > babyTravel + 1f && sceneTravel > sceneBaby + 1f
+            val t0 = 1_797_000_000_000L
+            val cA = OutingPicker.Candidate("A", t0, 90f, 0x0F0F0F0F0F0F0F0FL, null)
+            val cB = OutingPicker.Candidate("B", t0 + 5 * 60_000L, 89.5f, 0x5555555555555555L, null)
+            val penNormal = OutingPicker.penalty(cA, cB)
+            val penEvent = OutingPicker.penalty(cA, cB, PhotoGenre.EVENT.timeSpread)
+            val spreadOk = penEvent > penNormal && penNormal > 0f
+            val ok = sumsOk && keysOk && diffOk && rescoreOk && spreadOk
+            results.add(
+                Result(
+                    "🎨 장르 프리셋 3종: 가중치 차이·재점수화·시간 분산(v1.7.0)",
+                    ok,
+                    "가중치 합1=$sumsOk · 키/기본값=$keysOk · 차이=$diffOk · 👶아기컷 ${fmt(babyBest)}(아기장르) vs ${fmt(babyTravel)}(여행장르) · ✈️풍경컷 ${fmt(sceneTravel)}(여행장르) vs ${fmt(sceneBaby)}(아기장르) · 재점수화=$rescoreOk · 시간분산 감점 ${fmt(penNormal)}→${fmt(penEvent)}=$spreadOk"
+                )
+            )
+        }
+
+        // 47) 🧹 v1.7.0 StorageCleanup — 30/90일 스크린샷 · 5MB 이상 대용량 · ⭐ 즐겨찾기/🚫 제외 폴더 보호
+        run {
+            val now = 1_800_000_000_000L
+            val day = 86_400_000L
+            fun gp(id: Long, daysAgo: Int, bucket: String, name: String, size: Long) = GalleryPhoto(
+                id = id, uri = Uri.parse("content://test/$id"), displayName = name,
+                dateTakenMs = now - daysAgo * day, dateModifiedMs = now - daysAgo * day,
+                bucketId = "b$id", bucketName = bucket, width = 10, height = 10,
+                sizeBytes = size, mimeType = "image/jpeg"
+            )
+            val photos = listOf(
+                gp(1, 40, "Screenshots", "Screenshot_2026-11-10.png", 1_000_000L),
+                gp(2, 100, "Screenshots", "Screenshot_2026-09-10.png", 1_000_000L),
+                gp(3, 5, "Screenshots", "Screenshot_2026-12-17.png", 1_000_000L),
+                gp(4, 40, "Screenshots", "Screenshot_fav.png", 1_000_000L),
+                gp(5, 40, "카메라", "IMG_0040.jpg", 1_000_000L),
+                gp(6, 10, "카메라", "IMG_8MB.jpg", 8_000_000L),
+                gp(7, 10, "카메라", "IMG_6MB_fav.jpg", 6_000_000L),
+                gp(8, 10, "카메라", "IMG_2MB.jpg", 2_000_000L),
+                gp(9, 10, "EPIK", "IMG_7MB_epik.jpg", 7_000_000L)
+            )
+            val fav = setOf(4L, 7L)
+            val ex = setOf("EPIK")
+            val s30 = StorageCleanup.oldScreenshots(photos, now, StorageCleanup.SCREENSHOT_DAYS_30, fav, ex).map { it.id }
+            val s90 = StorageCleanup.oldScreenshots(photos, now, StorageCleanup.SCREENSHOT_DAYS_90, fav, ex).map { it.id }
+            val large = StorageCleanup.largePhotos(photos, favoriteIds = fav, excludedBuckets = ex).map { it.id }
+            val smallOnly = photos.filter { it.sizeBytes < StorageCleanup.LARGE_PHOTO_BYTES }
+            val fallback = StorageCleanup.largePhotos(smallOnly, favoriteIds = fav, excludedBuckets = ex)
+            val nameOk = StorageCleanup.isScreenshot(photos[0]) &&
+                StorageCleanup.isScreenshot(gp(20, 1, "카메라", "스크린샷_1.png", 10)) &&
+                !StorageCleanup.isScreenshot(photos[4])
+            val protectOk = 4L !in s30 && 3L !in s30 && 7L !in large && 9L !in large
+            val fallbackOk = fallback.firstOrNull()?.id == 8L && fallback.size == 5
+            val ok = nameOk && s30 == listOf(2L, 1L) && s90 == listOf(2L) && large == listOf(6L) &&
+                protectOk && fallbackOk && StorageCleanup.LARGE_PHOTO_BYTES == 5L * 1024 * 1024 &&
+                StorageCleanup.LARGE_TOP_N == 50
+            results.add(
+                Result(
+                    "🧹 오래된 스크린샷(30/90일)·대용량(5MB)·즐겨찾기 보호(v1.7.0)",
+                    ok,
+                    "30일 이상=${s30} · 90일 이상=${s90} · 5MB 이상=${large} · 즐겨찾기/제외폴더 보호=$protectOk · 5MB미만일때 용량 상위=${fallback.map { it.id }} · 파일명 판별=$nameOk"
+                )
+            )
+        }
+
+        // 48) 💾 v1.7.0 SessionStore v4 — 장르·취향 프로필 왕복 저장 · v3(없음) 하위 호환
+        run {
+            var taste = TasteProfile()
+            val keepF = baseFeatures(hasFace = true, sharp = 0.8f, smileAvg = 0.9f, eyeOpenAvg = 0.9f, warmth = 0.8f, colorfulness = 0.8f)
+            val delF = baseFeatures(hasFace = true, sharp = 0.25f, smileAvg = 0.1f, eyeOpenAvg = 0.2f, warmth = 0.1f, colorfulness = 0.1f)
+            repeat(3) { taste = TasteLearner.record(taste, keepF, true) }
+            repeat(2) { taste = TasteLearner.record(taste, delF, false) }
+            val saved = PersistedSession(
+                version = 4, tab = "MEMORY", mode = "travel", photoGenre = "baby",
+                tasteProfile = taste, groupingMode = "precise", outingStrength = "normal", pickPref = "five"
+            )
+            val encoded = SessionStore.encode(saved)
+            val back = SessionStore.parse(encoded)
+            val roundOk = back == saved && back?.version == 4 && back.photoGenre == "baby" &&
+                back.tasteProfile.learnedCount == 5 && back.tasteProfile.weights.size == 5 &&
+                back.tasteProfile.learnedCount == taste.learnedCount &&
+                back.tasteProfile.weights == taste.weights && back.tasteProfile.keepSum == taste.keepSum
+            // v3 세션(장르·취향 필드 없음) → AUTO · 빈 취향 프로필
+            val v3json = encoded
+                .replace(Regex(",\\s*\"photoGenre\":\"[a-z]+\""), "")
+                .replace(Regex(",\\s*\"taste\":\\{[^}]*\\}"), "")
+                .replace("\"v\":4", "\"v\":3")
+            val old = SessionStore.parse(v3json)
+            val oldOk = old != null && old.version == 3 && old.photoGenre == "auto" &&
+                old.tasteProfile == TasteProfile() && old.tasteProfile.learnedCount == 0 &&
+                old.groupingMode == "precise" && old.outingStrength == "normal" && old.pickPref == "five"
+            val ok = roundOk && oldOk
+            results.add(
+                Result(
+                    "💾 SessionStore v4 왕복(장르·취향) · v3 하위 호환(v1.7.0)",
+                    ok,
+                    "v4 왕복(장르·5건 학습·가중치·누적합 일치)=$roundOk · v3(필드 없음)→자동·빈 프로필=$oldOk · 저장 ${encoded.length}바이트"
+                )
+            )
+        }
+
         return results
     }
+
+    private fun formatMb(bytes: Long): String =
+        String.format(java.util.Locale.US, "%.1f", bytes / 1_000_000.0)
 
     /** 자가 점검용 4×4×3 색상 격자 생성 (채널별 밝기 + 결정적 셀 무늬 지터) */
     private fun sceneGrid(r: Float, g: Float, b: Float, jitter: Float = 0f): FloatArray {
@@ -1233,7 +1451,8 @@ object SelfCheck {
         warmth: Float = 0.5f,
         smileAvg: Float? = 0.5f,
         eyeOpenAvg: Float? = 0.8f,
-        sharp: Float = 0.6f
+        sharp: Float = 0.6f,
+        expo: Float = 0.7f
     ): PhotoFeatures {
         val grid = colorGrid ?: FloatArray(48) { i -> (40f + (i % 7) * 20f + colorOffset).coerceAtMost(255f) }
         return PhotoFeatures(
@@ -1247,7 +1466,7 @@ object SelfCheck {
             sharpTravel = sharp,
             colorfulness = colorfulness,
             thirds = thirds,
-            expo = 0.7f,
+            expo = expo,
             expoGroup = 0.6f,
             balance = 0.6f,
             mood = mood,

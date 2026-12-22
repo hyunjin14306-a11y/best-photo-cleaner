@@ -50,9 +50,6 @@ object YearAlbumExporter {
     /** 📚 N년 500장(또는 300장) 앨범 폴더 이름: 베스트앨범_2024_500 */
     fun pickFolderName(year: Int, limit: Int): String = "베스트앨범_${year}_$limit"
 
-    /** Pictures 기준 상대 경로 (trailing slash 없음) */
-    fun relativePath(year: Int): String = "${Environment.DIRECTORY_PICTURES}/${folderName(year)}"
-
     /** 폴더 이름을 직접 지정한 Pictures 상대 경로 */
     fun relativePathFor(folder: String): String = "${Environment.DIRECTORY_PICTURES}/$folder"
 
@@ -85,7 +82,7 @@ object YearAlbumExporter {
         if (photos.isEmpty()) return@withContext Outcome(0, 0, 0, label, "담을 사진이 없어요.")
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                exportQ(context.applicationContext, year, folder, photos, label, onProgress)
+                exportQ(context.applicationContext, folder, photos, label, onProgress)
             } else {
                 exportLegacy(context.applicationContext, directoryFolder = folder, photos = photos, label = label, onProgress = onProgress)
             }
@@ -98,7 +95,6 @@ object YearAlbumExporter {
 
     private fun exportQ(
         context: Context,
-        year: Int,
         folder: String,
         photos: List<GalleryPhoto>,
         label: String,

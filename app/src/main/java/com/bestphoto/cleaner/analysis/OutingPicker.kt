@@ -28,7 +28,7 @@ object OutingPicker {
 
     const val MAX_PENALTY = 42f
 
-    fun penalty(c: Candidate<*>, p: Candidate<*>): Float {
+    fun penalty(c: Candidate<*>, p: Candidate<*>, timeSpread: Float = 1f): Float {
         var pen = 0f
         val ham = PhotoGrouping.hamming(c.dHash, p.dHash)
         pen += when {
@@ -44,7 +44,7 @@ object OutingPicker {
         }
         if (c.timeMs > 0L && p.timeMs > 0L) {
             val dt = abs(c.timeMs - p.timeMs)
-            pen += when {
+            pen += timeSpread * when {
                 dt <= 2 * 60_000L -> 14f
                 dt <= 8 * 60_000L -> 7f
                 dt <= 20 * 60_000L -> 3f
@@ -56,9 +56,10 @@ object OutingPicker {
 
     /**
      * 상위 [k]장을 뽑아 원래 인덱스로 돌려준다. 결과는 점수 높은 순(동점이면 원래 순서).
+     * @param timeSpread 시간이 가까운 컷에 주는 감점 배율 (🎉 행사·일상 장르는 1.6 — 시간 분산 강화)
      * @return 뽑힌 후보 인덱스 목록 (맨 앞이 세션의 대표 추천 컷)
      */
-    fun pick(cands: List<Candidate<*>>, k: Int): List<Int> {
+    fun pick(cands: List<Candidate<*>>, k: Int, timeSpread: Float = 1f): List<Int> {
         val n = cands.size
         if (n == 0 || k <= 0) return emptyList()
         val want = k.coerceAtMost(n)
@@ -70,7 +71,7 @@ object OutingPicker {
             for (i in 0 until n) {
                 if (used[i]) continue
                 var pen = 0f
-                for (p in picked) pen = maxOf(pen, penalty(cands[i], cands[p]))
+                for (p in picked) pen = maxOf(pen, penalty(cands[i], cands[p], timeSpread))
                 val eff = cands[i].score - pen
                 if (eff > bestEff + 1e-6f) {
                     bestEff = eff

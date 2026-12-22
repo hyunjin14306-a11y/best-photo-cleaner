@@ -1,6 +1,7 @@
 package com.bestphoto.cleaner.data
 
 import android.content.Context
+import com.bestphoto.cleaner.analysis.TasteProfile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -13,8 +14,8 @@ import java.nio.charset.StandardCharsets
  * - 분석 진행/완료 여부 (앱을 나가도 분석을 이어서 재개하기 위함)
  */
 data class PersistedSession(
-    /** 저장 형식 버전 (v1 = v1.4.1 이전, v2 = v1.5.0, v3 = v1.6.0 — 나들이·장소 세션/정밀 모드·추천 개수 추가) */
-    val version: Int = 3,
+    /** 저장 형식 버전 (v1 = v1.4.1 이전, v2 = v1.5.0, v3 = v1.6.0, v4 = v1.7.0 — 장르·취향 학습 추가) */
+    val version: Int = 4,
     val tab: String = "MEMORY",
     val mode: String = "person",
     val sensitivity: String = "normal",
@@ -44,7 +45,11 @@ data class PersistedSession(
     /** v1.6.0 나들이 세션 강도: relaxed / normal */
     val outingStrength: String = "relaxed",
     /** v1.6.0 세션당 추천 컷 수: auto / one / three / five */
-    val pickPref: String = "auto"
+    val pickPref: String = "auto",
+    /** 🎨 v1.7.0 장르별 가중치 프리셋: auto / baby / travel / event */
+    val photoGenre: String = "auto",
+    /** 🧠 v1.7.0 내 취향 학습 프로필 (없으면 빈 프로필) */
+    val tasteProfile: TasteProfile = TasteProfile()
 )
 
 /** 세션 상태를 앱 내부 저장소(context.filesDir/photo_session.json)에만 저장한다. */
@@ -77,7 +82,7 @@ class SessionStore(context: Context) {
 
     companion object {
         const val FILE_NAME = "photo_session.json"
-        private const val FORMAT_VERSION = 3
+        private const val FORMAT_VERSION = 4
         private const val OLDEST_SUPPORTED = 1
 
         private fun longArray(ids: Collection<Long>): JSONArray {
@@ -116,7 +121,37 @@ class SessionStore(context: Context) {
             o.put("groupingMode", s.groupingMode)
             o.put("outingStrength", s.outingStrength)
             o.put("pickPref", s.pickPref)
+            o.put("photoGenre", s.photoGenre)
+            o.put("taste", encodeTaste(s.tasteProfile))
             return o.toString()
+        }
+
+        private fun encodeTaste(p: TasteProfile): JSONObject {
+            fun arr(values: List<Float>) = JSONArray().apply { for (v in values) put(v.toDouble()) }
+            return JSONObject().apply {
+                put("n", p.learnedCount)
+                put("k", p.keepCount)
+                put("d", p.deleteCount)
+                put("ks", arr(p.keepSum))
+                put("ds", arr(p.deleteSum))
+                put("w", arr(p.weights))
+            }
+        }
+
+        private fun parseTaste(o: JSONObject?): TasteProfile {
+            if (o == null) return TasteProfile()
+            fun floats(name: String): List<Float> {
+                val a = o.optJSONArray(name) ?: return emptyList()
+                return (0 until a.length()).map { a.optDouble(it, 0.0).toFloat() }
+            }
+            return TasteProfile(
+                learnedCount = o.optInt("n", 0),
+                keepCount = o.optInt("k", 0),
+                deleteCount = o.optInt("d", 0),
+                keepSum = floats("ks"),
+                deleteSum = floats("ds"),
+                weights = floats("w")
+            )
         }
 
         fun parse(text: String): PersistedSession? = try {
@@ -149,7 +184,9 @@ class SessionStore(context: Context) {
                     timelineUnit = o.optString("timelineUnit", "day").takeIf { it.isNotEmpty() } ?: "day",
                     groupingMode = o.optString("groupingMode", "outing").takeIf { it.isNotEmpty() } ?: "outing",
                     outingStrength = o.optString("outingStrength", "relaxed").takeIf { it.isNotEmpty() } ?: "relaxed",
-                    pickPref = o.optString("pickPref", "auto").takeIf { it.isNotEmpty() } ?: "auto"
+                    pickPref = o.optString("pickPref", "auto").takeIf { it.isNotEmpty() } ?: "auto",
+                    photoGenre = o.optString("photoGenre", "auto").takeIf { it.isNotEmpty() } ?: "auto",
+                    tasteProfile = parseTaste(o.optJSONObject("taste"))
                 )
             }
         } catch (_: Throwable) {

@@ -19,7 +19,6 @@ data class GrowthProfile(
     val birthday: String? = null
 ) {
     val birthdayDate: LocalDate? get() = Growth.parseDate(birthday)
-    val hasBirthday: Boolean get() = birthdayDate != null
     val displayName: String get() = nickname.trim().ifEmpty { DEFAULT_NICKNAME }
 
     companion object {
@@ -36,9 +35,6 @@ object Growth {
         return runCatching { LocalDate.parse(t) }.getOrNull()
             ?.takeIf { it.year in 1900..2100 }
     }
-
-    fun normalize(year: Int, month: Int, day: Int): LocalDate? =
-        runCatching { LocalDate.of(year, month, day) }.getOrNull()?.takeIf { it.year in 1900..2100 }
 
     /** 생일 ~ 기준일 개월 수 (생일 전이면 null) */
     fun ageMonths(birthday: LocalDate, on: LocalDate): Int? {

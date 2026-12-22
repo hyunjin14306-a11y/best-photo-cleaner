@@ -125,6 +125,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.bestphoto.cleaner.analysis.MemoryRecommendation
 import com.bestphoto.cleaner.analysis.PhotoScoring
+import com.bestphoto.cleaner.analysis.StorageCleanup
+import com.bestphoto.cleaner.analysis.TasteLearner
+import com.bestphoto.cleaner.analysis.TasteProfile
 import com.bestphoto.cleaner.analysis.YearAlbumPicker
 import com.bestphoto.cleaner.data.AlbumSummary
 import com.bestphoto.cleaner.data.DatePeriod
@@ -137,6 +140,7 @@ import com.bestphoto.cleaner.data.GroupingMode
 import com.bestphoto.cleaner.data.OnThisDay
 import com.bestphoto.cleaner.data.OnThisDayMoment
 import com.bestphoto.cleaner.data.OutingStrength
+import com.bestphoto.cleaner.data.PhotoGenre
 import com.bestphoto.cleaner.data.PhotoNote
 import com.bestphoto.cleaner.data.PhotoNotesStore
 import com.bestphoto.cleaner.data.PickCountPref
@@ -147,7 +151,6 @@ import com.bestphoto.cleaner.data.SwipeOrigin
 import com.bestphoto.cleaner.data.Timeline
 import com.bestphoto.cleaner.data.TimelineUnit
 import com.bestphoto.cleaner.data.TrashRestoreRules
-import com.bestphoto.cleaner.data.TrashedPhoto
 import com.bestphoto.cleaner.data.ViewSize
 import com.bestphoto.cleaner.data.YearAlbumExporter
 import kotlinx.coroutines.launch
@@ -160,6 +163,15 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/** ✨ 추천·정리 탭 안의 보기 전환 (v1.7.0 — 나들이 세션 / 오래된 스크린샷 / 대용량) */
+private enum class CleanupView(val label: String) {
+    RECOMMEND("📸 나들이 세션"),
+    SCREENSHOTS("🖼️ 스크린샷"),
+    LARGE("📦 대용량")
+}
+
+private data class AutoCullRequest(val title: String, val photos: List<ScoredPhoto>)
 
 @Composable
 fun PhotoCleanerApp(viewModel: PhotoCleanerViewModel = viewModel()) {
@@ -429,6 +441,10 @@ private fun HomeScreen(
     // v1.4.0 — 성장 프로필 설정 시트 · 비교 다이얼로그 나란히 보기 초기값
     var showProfileEdit by remember { mutableStateOf(false) }
     var compareSideBySide by remember { mutableStateOf(false) }
+    // v1.7.0 — ✨ 정리 보기 전환 · 🧠 취향 상세 · ✂️ Auto-Cull 미리보기
+    var cleanupView by rememberSaveable { mutableStateOf(CleanupView.RECOMMEND) }
+    var showTaste by remember { mutableStateOf(false) }
+    var autoCullRequest by remember { mutableStateOf<AutoCullRequest?>(null) }
 
     // 🚫 제외 폴더 사진은 화면 집계·추천·삭제 어디에도 섞이지 않는다
     val visiblePhotos = remember(state.allPhotos, state.excludedBuckets) {
@@ -592,7 +608,17 @@ private fun HomeScreen(
         bottomBar = {
             when (state.tab) {
                 HomeTab.MEMORY -> {
-                    if (state.phase == Phase.RESULT && deletePhotos.isNotEmpty()) {
+                    if (cleanupView != CleanupView.RECOMMEND) {
+                        if (timelineSelectedPhotos.isNotEmpty()) {
+                            TimelineSelectionBar(
+                                count = timelineSelectedPhotos.size,
+                                bytes = timelineSelectedBytes,
+                                onFavorite = { viewModel.favoriteMany(timelineSelectedPhotos.map { it.id }) },
+                                onKeep = { viewModel.keepTimelineMany(timelineSelectedPhotos.map { it.id }) },
+                                onDelete = { openReview(PhotoCleanerViewModel.DeleteOrigin.TIMELINE, timelineSelectedPhotos) }
+                            )
+                        }
+                    } else if (state.phase == Phase.RESULT && deletePhotos.isNotEmpty()) {
                         DeleteBottomBar("🧐 정리할 ${deletePhotos.size}장 최종 검토 · ${formatBytes(deleteBytes)}") {
                             openReview(PhotoCleanerViewModel.DeleteOrigin.MEMORY, deletePhotos)
                         }
@@ -669,7 +695,16 @@ private fun HomeScreen(
                     onOpenFolderExclude = openFolderExclude,
                     trashCount = state.trashPhotos.size,
                     onOpenTrash = openTrash,
-                    onRequestLocationPermission = onRequestLocationPermission
+                    onRequestLocationPermission = onRequestLocationPermission,
+                    cleanupView = cleanupView,
+                    onSelectCleanup = { v ->
+                        if (v != cleanupView) {
+                            viewModel.clearTimelineSelection()
+                            cleanupView = v
+                        }
+                    },
+                    onOpenTaste = { showTaste = true },
+                    onOpenAutoCull = { title, photos -> autoCullRequest = AutoCullRequest(title, photos) }
                 )
 
                 HomeTab.CALENDAR -> CalendarTabScreen(
@@ -878,6 +913,30 @@ private fun HomeScreen(
             excludedBuckets = state.excludedBuckets,
             onApply = viewModel::setExcludedBuckets,
             onDismiss = { showFolderExclude = false }
+        )
+    }
+
+    // 🧠 v1.7.0 내 취향 학습 상세 · 초기화
+    if (showTaste) {
+        TasteDialog(
+            profile = state.tasteProfile,
+            onReset = viewModel::resetTaste,
+            onDismiss = { showTaste = false }
+        )
+    }
+
+    // ✂️ v1.7.0 Auto-Cull 드라이런 미리보기 — 확인 시 OS 30일 휴지통
+    val autoCullNow = autoCullRequest
+    if (autoCullNow != null) {
+        AutoCullSheet(
+            title = autoCullNow.title,
+            photos = autoCullNow.photos,
+            favoriteIds = state.favoriteIds,
+            onConfirm = { ids ->
+                viewModel.startDeleteIds(ids, PhotoCleanerViewModel.DeleteOrigin.TIMELINE)
+                autoCullRequest = null
+            },
+            onDismiss = { autoCullRequest = null }
         )
     }
 }
@@ -2213,7 +2272,11 @@ private fun MemoryTabContent(
     onOpenFolderExclude: () -> Unit,
     trashCount: Int = 0,
     onOpenTrash: () -> Unit = {},
-    onRequestLocationPermission: () -> Unit = {}
+    onRequestLocationPermission: () -> Unit = {},
+    cleanupView: CleanupView = CleanupView.RECOMMEND,
+    onSelectCleanup: (CleanupView) -> Unit = {},
+    onOpenTaste: () -> Unit = {},
+    onOpenAutoCull: (String, List<ScoredPhoto>) -> Unit = { _, _ -> }
 ) {
     val statText = when (state.phase) {
         Phase.RESULT -> "${yearTotal}장 · 정리 ${deleteCount}장 (${formatBytes(deleteBytes)})"
@@ -2236,8 +2299,6 @@ private fun MemoryTabContent(
                 g.bestSharp,
                 sessionKey = g.sessionKey,
                 sessionTitle = g.sessionTitle,
-                sessionTimeLabel = g.sessionTimeLabel,
-                sessionPlaceLabel = g.sessionPlaceLabel,
                 recommendedCount = g.recommendedCount.coerceAtMost(ps.size),
                 isOutingSession = g.isOutingSession
             )
@@ -2246,6 +2307,16 @@ private fun MemoryTabContent(
     }
     val columns = state.viewSize.columns
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    // 🧹 v1.7.0 정리 보기(스크린샷·대용량) 계산 — 분석된 사진 목록에서만 고른다 (⭐ 즐겨찾기·🚫 제외 폴더 자동 보호)
+    val nowMs = remember(state.filteredPhotos.size, state.yearFilter, state.albumId) { System.currentTimeMillis() }
+    var shotAge by rememberSaveable { mutableIntStateOf(StorageCleanup.SCREENSHOT_DAYS_30) }
+    val cleanupShots = remember(state.filteredPhotos, state.favoriteIds, state.excludedBuckets, shotAge, nowMs) {
+        StorageCleanup.oldScreenshots(state.filteredPhotos, nowMs, shotAge, state.favoriteIds, state.excludedBuckets)
+    }
+    val cleanupLarge = remember(state.filteredPhotos, state.favoriteIds, state.excludedBuckets, nowMs) {
+        StorageCleanup.largePhotos(state.filteredPhotos, favoriteIds = state.favoriteIds, excludedBuckets = state.excludedBuckets)
+    }
+    val allScored = remember(state.groups) { state.groups.flatMap { it.photos }.distinctBy { it.photo.id } }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -2257,6 +2328,8 @@ private fun MemoryTabContent(
             item(key = "tabs") {
                 HomeTabSwitcher(selected = selectedTab, onSelect = onSelectTab)
             }
+            // 🧹 v1.7.0 스크린샷·대용량 정리 보기에서는 목록이 바로 보이도록 대시보드를 접는다
+            if (cleanupView == CleanupView.RECOMMEND) {
             item(key = "dashboard") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     // v1.4.0 베베메모 스타일 대시보드: 성장 프로필 → 요약 지표 → 그해 오늘 → 연도/요약 바 → 달력
@@ -2306,6 +2379,7 @@ private fun MemoryTabContent(
                     )
                 }
             }
+            }
         }
 
         if (state.phase == Phase.NEEDS_SCAN) {
@@ -2322,9 +2396,15 @@ private fun MemoryTabContent(
 
         if (state.phase == Phase.RESULT) {
             if (!photoOnly) {
-                // 🎈 v1.6.0 상단 간편 조절 칩: 느슨하게(하루/2시간) · 보통(1시간) · 정밀(중복·연사) + 세션당 추천 개수
+                item(key = "cleanup-switch") {
+                    CleanupViewChips(selected = cleanupView, onSelect = onSelectCleanup)
+                }
+            }
+            if (cleanupView == CleanupView.RECOMMEND) {
+            if (!photoOnly) {
+                // 🎈 v1.6.0 상단 간편 조절 칩 + 🎨 v1.7.0 장르 프리셋 + 🧠 취향 학습 배지
                 item(key = "quick-chips") {
-                    GroupingQuickChips(state = state, viewModel = viewModel)
+                    GroupingQuickChips(state = state, viewModel = viewModel, onOpenTaste = onOpenTaste)
                 }
                 item(key = "summary") {
                     SummaryCard(
@@ -2360,6 +2440,14 @@ private fun MemoryTabContent(
                             modifier = Modifier.fillMaxWidth(),
                             onClick = onOpenSwipe
                         )
+                        // ✂️ v1.7.0 예산형 Auto-Cull — 지우기 전에 남길 N장·확보 용량을 미리 보여 준다
+                        if (allScored.isNotEmpty()) {
+                            ActionPill(
+                                text = "✂️ 상위 N장만 남기기 (전체 ${allScored.size}장)",
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = { onOpenAutoCull("전체 사진 ${allScored.size}장", allScored) }
+                            )
+                        }
                         if (settingsOpen) {
                             ControlsCard(state, viewModel)
                             Card(
@@ -2549,7 +2637,13 @@ private fun MemoryTabContent(
                         item(key = "sf-${section.key}-$gi") {
                             OutingSessionFooter(
                                 onCompareSideBySide = { onOpenCompareSideBySide(groupKey) },
-                                onUngroup = { viewModel.ungroupPhotos(group.photoIds) }
+                                onUngroup = { viewModel.ungroupPhotos(group.photoIds) },
+                                onAutoCull = {
+                                    onOpenAutoCull(
+                                        "${group.sessionTitle ?: section.title} · 사진 ${group.photos.size}장",
+                                        group.photos
+                                    )
+                                }
                             )
                         }
                     } else {
@@ -2604,6 +2698,230 @@ private fun MemoryTabContent(
                     }
                 }
             }
+            } else if (cleanupView == CleanupView.SCREENSHOTS) {
+                item(key = "cleanup-shots-head") {
+                    CleanupHeader(
+                        title = "🖼️ 오래된 스크린샷 ${cleanupShots.size}장 · ${formatBytes(cleanupShots.sumOf { it.sizeBytes })}",
+                        note = "30일/90일 이상 지난 스크린샷만 모았어요. ⭐ 즐겨찾기와 🚫 제외 폴더는 자동으로 빠져요. 사진을 탭해 체크한 뒤 아래 버튼으로 30일 휴지통에 정리해요.",
+                        chips = listOf(StorageCleanup.SCREENSHOT_DAYS_30 to "30일 이상", StorageCleanup.SCREENSHOT_DAYS_90 to "90일 이상"),
+                        selectedChip = shotAge,
+                        onSelectChip = { shotAge = it },
+                        allSelected = cleanupShots.isNotEmpty() && cleanupShots.all { it.id in state.timelineSelectedIds },
+                        onToggleAll = {
+                            if (cleanupShots.all { it.id in state.timelineSelectedIds }) viewModel.clearTimelineSelection()
+                            else viewModel.selectTimelineMany(cleanupShots.map { it.id })
+                        }
+                    )
+                }
+                if (cleanupShots.isEmpty()) {
+                    item(key = "cleanup-shots-empty") {
+                        Text(
+                            "🖼️ ${shotAge}일 이상 지난 스크린샷이 없어요. (⭐ 즐겨찾기·🚫 제외 폴더 제외)",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+                items(cleanupShots.chunked(3), key = { row -> "cs-${row.first().id}" }) { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        row.forEach { p ->
+                            CleanupPhotoTile(
+                                photo = p,
+                                selected = p.id in state.timelineSelectedIds,
+                                onClick = { viewModel.toggleTimelineSelection(p.id) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+            } else {
+                item(key = "cleanup-large-head") {
+                    CleanupHeader(
+                        title = "📦 대용량 사진 ${cleanupLarge.size}장 · ${formatBytes(cleanupLarge.sumOf { it.sizeBytes })}",
+                        note = "5MB 이상 큰 사진부터(없으면 용량 상위) 최대 50장을 보여줘요. ⭐ 즐겨찾기와 🚫 제외 폴더는 자동으로 빠져요. 사진을 탭해 체크한 뒤 아래 버튼으로 30일 휴지통에 정리해요.",
+                        allSelected = cleanupLarge.isNotEmpty() && cleanupLarge.all { it.id in state.timelineSelectedIds },
+                        onToggleAll = {
+                            if (cleanupLarge.all { it.id in state.timelineSelectedIds }) viewModel.clearTimelineSelection()
+                            else viewModel.selectTimelineMany(cleanupLarge.map { it.id })
+                        }
+                    )
+                }
+                if (cleanupLarge.isEmpty()) {
+                    item(key = "cleanup-large-empty") {
+                        Text(
+                            "📦 정리할 대용량 사진이 없어요. (⭐ 즐겨찾기·🚫 제외 폴더 제외)",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+                items(cleanupLarge.chunked(3), key = { row -> "cl-${row.first().id}" }) { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        row.forEach { p ->
+                            CleanupPhotoTile(
+                                photo = p,
+                                selected = p.id in state.timelineSelectedIds,
+                                onClick = { viewModel.toggleTimelineSelection(p.id) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CleanupViewChips(selected: CleanupView, onSelect: (CleanupView) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        CleanupView.entries.forEach { v ->
+            FilterChip(
+                selected = selected == v,
+                onClick = { onSelect(v) },
+                label = { Text(v.label, fontSize = 12.sp, maxLines = 1, softWrap = false) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun CleanupHeader(
+    title: String,
+    note: String,
+    allSelected: Boolean,
+    onToggleAll: () -> Unit,
+    chips: List<Pair<Int, String>> = emptyList(),
+    selectedChip: Int = 0,
+    onSelectChip: (Int) -> Unit = {}
+) {
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                note,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                lineHeight = 16.sp
+            )
+            if (chips.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    chips.forEach { (days, label) ->
+                        FilterChip(
+                            selected = selectedChip == days,
+                            onClick = { onSelectChip(days) },
+                            label = { Text(label, fontSize = 12.sp, maxLines = 1, softWrap = false) }
+                        )
+                    }
+                }
+            }
+            OutlinedButton(
+                onClick = onToggleAll,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 40.dp),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(
+                    if (allSelected) "선택 해제" else "전체 선택",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CleanupPhotoTile(
+    photo: GalleryPhoto,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier = modifier
+            .aspectRatio(1f)
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .then(if (selected) Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, shape) else Modifier)
+            .clickable(onClick = onClick)
+    ) {
+        AsyncImage(
+            model = photo.uri,
+            contentDescription = photo.displayName,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(5.dp)
+        ) {
+            Text(
+                if (selected) "✓ 선택" else "＋ 선택",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+            )
+        }
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = Color.Black.copy(alpha = 0.55f),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(5.dp)
+        ) {
+            Text(
+                formatBytes(photo.sizeBytes),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+            )
         }
     }
 }
@@ -3211,9 +3529,13 @@ private fun RoundToggle(
     }
 }
 
-/** 🎈 v1.6.0 상단 간편 조절 칩 — 나들이 강도(느슨하게/보통/정밀) + 세션당 추천 개수 (가로 스크롤: 큰 글꼴에서도 안 잘림) */
+/** 🎈 v1.6.0/v1.7.0 상단 간편 조절 칩 — 🎨 장르 프리셋 · 🧠 취향 학습 · 나들이 강도(느슨하게/보통/정밀) + 세션당 추천 개수 (가로 스크롤: 큰 글꼴에서도 안 잘림) */
 @Composable
-private fun GroupingQuickChips(state: UiState, viewModel: PhotoCleanerViewModel) {
+private fun GroupingQuickChips(
+    state: UiState,
+    viewModel: PhotoCleanerViewModel,
+    onOpenTaste: () -> Unit = {}
+) {
     val outing = state.groupingMode == GroupingMode.OUTING
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -3224,6 +3546,59 @@ private fun GroupingQuickChips(state: UiState, viewModel: PhotoCleanerViewModel)
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            Text(
+                "🎨 장르 프리셋 (바꾸면 재스캔 없이 바로 재점수화)",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                PhotoGenre.entries.forEach { g ->
+                    FilterChip(
+                        selected = state.photoGenre == g,
+                        onClick = { viewModel.setPhotoGenre(g) },
+                        label = { Text(g.shortLabel, fontSize = 12.sp, maxLines = 1, softWrap = false) }
+                    )
+                }
+            }
+            Text(
+                state.photoGenre.desc,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                lineHeight = 16.sp
+            )
+            // 🧠 v1.7.0 내 취향 학습 배지 — 탭하면 상세·초기화 팝업
+            val taste = state.tasteProfile
+            val badgeShape = RoundedCornerShape(999.dp)
+            Surface(
+                shape = badgeShape,
+                color = if (taste.active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                border = if (taste.active) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .clip(badgeShape)
+                    .clickable(onClick = onOpenTaste)
+            ) {
+                Text(
+                    tasteBadgeText(taste),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (taste.active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+            Text(
+                "학습 결과는 추천 순서에만 반영하고 사진을 자동으로 지우지 않아요.",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                lineHeight = 15.sp
+            )
+            Spacer(Modifier.height(2.dp))
             Text(
                 "스마트 묶기 강도",
                 fontSize = 13.sp,
@@ -3436,12 +3811,14 @@ private fun OutingSessionHeaderCard(
     }
 }
 
-/** 🎈 v1.6.0 나들이 세션 카드 끝 — ⚖ 나란히 비교 · 🔓 그룹 풀기 */
+/** 🎈 v1.6.0/v1.7.0 나들이 세션 카드 끝 — ⚖ 나란히 비교 · 🔓 그룹 풀기 · ✂️ 상위 N장만 남기기 */
 @Composable
 private fun OutingSessionFooter(
     onCompareSideBySide: () -> Unit,
-    onUngroup: () -> Unit
+    onUngroup: () -> Unit,
+    onAutoCull: () -> Unit
 ) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3487,6 +3864,13 @@ private fun OutingSessionFooter(
                 softWrap = false
             )
         }
+    }
+    // ✂️ v1.7.0 이 세션에서 상위 N장만 남기기 — 드라이런 미리보기 후 OS 30일 휴지통
+    ActionPill(
+        text = "✂️ 상위 N장만 남기기 (이 세션)",
+        modifier = Modifier.fillMaxWidth(),
+        onClick = onAutoCull
+    )
     }
 }
 
@@ -4250,7 +4634,7 @@ private fun ActionPill(text: String, modifier: Modifier = Modifier, onClick: () 
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
     }
@@ -7060,7 +7444,108 @@ private fun AddYearPhotosDialog(
 
 // ── 포맷 도우미 ────────────────────────────────────────────────────────
 
-private fun formatBytes(bytes: Long): String {
+private fun tasteBadgeText(p: TasteProfile): String =
+    if (p.active) "🧠 내 취향 학습 중 (${p.learnedCount}건 반영)"
+    else "🧠 내 취향 학습 ${p.learnedCount}/${TasteLearner.MIN_SAMPLES}건"
+
+/** 🧠 v1.7.0 내 취향 학습 상세 팝업 — 축별 가중치와 초기화 버튼 */
+@Composable
+private fun TasteDialog(
+    profile: TasteProfile,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val weights = if (profile.weights.size == TasteLearner.AXIS_COUNT) profile.weights.toFloatArray()
+    else TasteLearner.adjustedWeights(profile, TasteLearner.BASE_WEIGHTS)
+    val base = TasteLearner.BASE_WEIGHTS
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(14.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "🧠 내 취향 학습",
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 17.sp,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    if (profile.active) {
+                        "남김 ${profile.keepCount}건 · 정리 ${profile.deleteCount}건 — 총 ${profile.learnedCount}건을 추천 순서에 반영했어요."
+                    } else {
+                        "남김 ${profile.keepCount}건 · 정리 ${profile.deleteCount}건 — ${TasteLearner.MIN_SAMPLES}건 이상 모이면 추천 순서에 반영돼요."
+                    },
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                TasteLearner.AXIS_LABELS.forEachIndexed { i, label ->
+                    val w = weights.getOrElse(i) { 0f }
+                    val b = base.getOrElse(i) { 0f }
+                    val diffPct = if (b > 0f) Math.round((w / b - 1f) * 100f) else 0
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            label,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            modifier = Modifier.width(84.dp)
+                        )
+                        Text(
+                            "${Math.round(w * 100)}% (기본 ${Math.round(b * 100)}% · ${if (diffPct >= 0) "+" else ""}${diffPct}%)",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Text(
+                    "· 사진을 남기거나 정리할 때마다 그 사진의 밝기·선명도·얼굴/표정·따뜻한 색감·구도/안정 특성을 기기 안에서만 누적해요.\n" +
+                        "· 가중치는 기본값의 ±25% 안에서만 조정되고, 학습 결과로 사진을 자동으로 지우지 않아요.",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 15.sp
+                )
+                OutlinedButton(
+                    onClick = onReset,
+                    enabled = profile.learnedCount > 0,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("초기화", fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("닫기", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+internal fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
     val kb = bytes / 1024.0
     if (kb < 1024.0) return String.format(Locale.US, "%.0f KB", kb)
