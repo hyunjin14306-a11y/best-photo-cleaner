@@ -13,6 +13,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.bestphoto.cleaner.analysis.ClusteredPhoto
 import com.bestphoto.cleaner.analysis.MemoryRecommendation
+import com.bestphoto.cleaner.analysis.OutingPicker
+import com.bestphoto.cleaner.analysis.OutingSessions
 import com.bestphoto.cleaner.analysis.PhotoAnalyzer
 import com.bestphoto.cleaner.analysis.PhotoFeatures
 import com.bestphoto.cleaner.analysis.PhotoGrouping
@@ -27,9 +29,12 @@ import com.bestphoto.cleaner.data.Growth
 import com.bestphoto.cleaner.data.GrowthProfile
 import com.bestphoto.cleaner.data.GrowthProfileStore
 import com.bestphoto.cleaner.data.GroupBasis
+import com.bestphoto.cleaner.data.GroupingMode
 import com.bestphoto.cleaner.data.PersistedSession
+import com.bestphoto.cleaner.data.OutingStrength
 import com.bestphoto.cleaner.data.PhotoNote
 import com.bestphoto.cleaner.data.PhotoNotesStore
+import com.bestphoto.cleaner.data.PickCountPref
 import com.bestphoto.cleaner.data.SafeDeletePolicy
 import com.bestphoto.cleaner.data.Sensitivity
 import com.bestphoto.cleaner.data.SessionStore
@@ -83,11 +88,17 @@ data class PhotoGroupUi(
     val sessionKey: String? = null,
     val sessionTitle: String? = null,
     val sessionTimeLabel: String? = null,
-    val sessionPlaceLabel: String? = null
+    val sessionPlaceLabel: String? = null,
+    /** 🎈 v1.6.0 나들이 세션에서 여러 장 추천한 경우, photos 앞쪽 [recommendedCount]장이 추천 컷 */
+    val recommendedCount: Int = 1,
+    /** 🎈 v1.6.0 나들이·장소 세션 카드인지 (여러 장 추천 + 나머지 정리 후보 UI) */
+    val isOutingSession: Boolean = false
 ) {
     val isMulti: Boolean get() = photos.size > 1
     /** 그룹에서 가장 추천하는 '💛 추억 추천 컷' */
     val recommended: ScoredPhoto get() = photos.first()
+    /** 🎈 추천 컷 목록 (나들이 세션은 여러 장, 정밀 모드는 1장) */
+    val recommendedPhotos: List<ScoredPhoto> get() = photos.take(recommendedCount.coerceIn(1, photos.size))
     val bestSharpPhoto: ScoredPhoto get() = photos.first()
     val photoIds: Set<Long> get() = photos.mapTo(HashSet()) { it.photo.id }
 }
@@ -167,8 +178,14 @@ data class UiState(
     val favoriteIds: Set<Long> = emptySet(),
     /** 🔓 '비슷한 사진 아님(그룹 풀기)'으로 낱장 처리한 사진 id */
     val ungroupedIds: Set<Long> = emptySet(),
-    /** 추억 추천 묶음 기준 (📍 시간·장소별 기본 / 📅 날짜별 / 📁 폴더별) */
+    /** 추억 추천 묶음 기준 (📍 시간·장소별 기본 / 📅 날짜별 / 📁 폴더별) — 🎯 정밀 모드에서 사용 */
     val groupBasis: GroupBasis = GroupBasis.TIME_PLACE,
+    /** 🎈 v1.6.0 스마트 묶기 모드 (나들이·장소 세션 기본 / 정밀 중복·연사) */
+    val groupingMode: GroupingMode = GroupingMode.OUTING,
+    /** 🎈 v1.6.0 나들이 세션 강도 (느슨하게 하루/2시간 · 보통 1시간) */
+    val outingStrength: OutingStrength = OutingStrength.RELAXED,
+    /** 🎈 v1.6.0 세션당 추천 컷 수 선택 (자동 / 1장 / 3장 / 5장) */
+    val pickPref: PickCountPref = PickCountPref.AUTO,
     /** 사진 보기 크기 (1열 피드 / 2열 큰 카드 / 3열 모아보기) */
     val viewSize: ViewSize = ViewSize.TWO,
     /** 지금 필터된 사진 중 기기 내부 캐시(feature cache)에 특징이 있는 장수 */
@@ -274,6 +291,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 favoriteIds = favorites,
                 ungroupedIds = saved.ungroupedIds.toSet(),
                 groupBasis = savedBasis,
+                groupingMode = GroupingMode.fromKey(saved.groupingMode),
+                outingStrength = OutingStrength.fromKey(saved.outingStrength),
+                pickPref = PickCountPref.fromKey(saved.pickPref),
                 viewSize = ViewSize.fromKey(saved.viewSize),
                 timelineUnit = TimelineUnit.fromKey(saved.timelineUnit),
                 growth = profile,
@@ -374,7 +394,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             viewSize = st.viewSize.key,
             yearFilter = st.yearFilter ?: 0,
             excludedBuckets = st.excludedBuckets.toList(),
-            timelineUnit = st.timelineUnit.key
+            timelineUnit = st.timelineUnit.key,
+            groupingMode = st.groupingMode.key,
+            outingStrength = st.outingStrength.key,
+            pickPref = st.pickPref.key
         )
     }
 
@@ -540,6 +563,40 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         persistSession()
         // 📍 시간·장소별은 세션 안에서만 묶으므로 기준이 바뀌면 다시 묶는다
         if (_state.value.phase == Phase.RESULT) regroup()
+    }
+
+    /** 🎈 v1.6.0 묶기 모드 전환 (나들이·장소 세션 ↔ 정밀 중복·연사) — 캐시로 즉시 재그룹핑 */
+    fun setGroupingMode(mode: GroupingMode) {
+        if (_state.value.groupingMode == mode) return
+        _state.update { it.copy(groupingMode = mode, ungroupedIds = emptySet()) }
+        resetCustomKeptForRegroup()
+        persistSession()
+        if (_state.value.phase == Phase.RESULT) regroup()
+    }
+
+    /** 🎈 v1.6.0 나들이 세션 강도 선택 (느슨하게 하루/2시간 ↔ 보통 1시간) — 정밀이면 나들이 모드로 전환 */
+    fun setOutingStrength(strength: OutingStrength) {
+        val st = _state.value
+        if (st.groupingMode == GroupingMode.OUTING && st.outingStrength == strength) return
+        _state.update { it.copy(groupingMode = GroupingMode.OUTING, outingStrength = strength, ungroupedIds = emptySet()) }
+        resetCustomKeptForRegroup()
+        persistSession()
+        if (_state.value.phase == Phase.RESULT) regroup()
+    }
+
+    /** 🎈 v1.6.0 세션당 추천 컷 수 선택 (자동 / 1장 / 3장 / 5장) — 캐시로 즉시 재그룹핑 */
+    fun setPickPref(pref: PickCountPref) {
+        if (_state.value.pickPref == pref) return
+        _state.update { it.copy(pickPref = pref) }
+        resetCustomKeptForRegroup()
+        persistSession()
+        if (_state.value.phase == Phase.RESULT) regroup()
+    }
+
+    /** 묶기 모드·강도·추천 개수가 바뀌면 사용자가 직접 바꿔 둔 남김을 새 추천으로 다시 계산한다 (⭐ 즐겨찾기는 항상 보호) */
+    private fun resetCustomKeptForRegroup() {
+        keptCustomized = false
+        pendingRestoreKept = null
     }
 
     fun setViewSize(size: ViewSize) {
@@ -794,6 +851,21 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val placeLabel: String
     )
 
+    private fun scoredOf(cp: ClusteredPhoto<GalleryPhoto>, mode: ShootMode, outing: Boolean): ScoredPhoto =
+        ScoredPhoto(
+            photo = cp.item,
+            features = cp.features,
+            score = PhotoScoring.score(cp.features, mode),
+            // 🎈 나들이 세션은 '밝고·선명하고·귀엽게 나온' 점수, 🎯 정밀 모드는 기존 추억 점수
+            memorable = if (outing) PhotoScoring.outingPickScore(cp.features) else PhotoScoring.memorableScore(cp.features),
+            mode = mode
+        )
+
+    private fun singleGroupOf(cp: ClusteredPhoto<GalleryPhoto>, mode: ShootMode, outing: Boolean): PhotoGroupUi {
+        val sp = scoredOf(cp, mode, outing)
+        return PhotoGroupUi(listOf(sp), PhotoScoring.sharp(cp.features, mode))
+    }
+
     private fun computeGroups(
         photos: List<GalleryPhoto>,
         mode: ShootMode,
@@ -801,7 +873,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         features: Map<Long, PhotoFeatures>,
         favorites: Set<Long>,
         ungrouped: Set<Long>,
-        basis: GroupBasis = GroupBasis.TIME_PLACE
+        basis: GroupBasis = GroupBasis.TIME_PLACE,
+        groupingMode: GroupingMode = GroupingMode.OUTING,
+        outingStrength: OutingStrength = OutingStrength.RELAXED,
+        pickPref: PickCountPref = PickCountPref.AUTO
     ): GroupComputation {
         val items = ArrayList<ClusteredPhoto<GalleryPhoto>>(photos.size)
         for (p in photos) {
@@ -809,8 +884,74 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             // v1.4.1 — 가로/세로 방향 게이트용으로 원본 width/height도 넘긴다
             items.add(ClusteredPhoto(p, p.dateTakenMs, f, p.width, p.height))
         }
-        // v1.5.0 — 📍 시간·장소별: 먼저 같은 날짜·2시간·800m(또는 GPS 없으면 30분) 세션으로 나누고
-        //           '그 세션 안에서만' 유사 사진을 묶는다. 다른 장소·시간대 사진이 섞이는 현상을 원천 차단.
+        val scoreOrder = compareByDescending<ScoredPhoto> { it.memorable }
+            .thenByDescending { it.score }
+            .thenBy { it.photo.id }
+
+        // ── 🎈 v1.6.0 나들이·장소 세션 모드 (기본) ────────────────────────────────
+        // 같은 날짜·시간·장소 세션을 하나의 '나들이 묶음'으로 만들고, 그 안에서
+        // 밝고·선명하고·귀엽게 나온 베스트 컷을 여러 장 추천(남김), 나머지는 정리 후보로 둔다.
+        if (groupingMode == GroupingMode.OUTING) {
+            val sessions = OutingSessions.group(
+                items = items,
+                timeOf = { it.timeMs },
+                latOf = { it.features.lat },
+                lonOf = { it.features.lon },
+                strength = outingStrength
+            )
+            val groups = ArrayList<PhotoGroupUi>()
+            val kept = HashSet<Long>()
+            for (s in sessions) {
+                // 🔓 그룹 풀기로 표시된 사진은 세션에서 빼 낱장 컷으로
+                val active = ArrayList<ClusteredPhoto<GalleryPhoto>>(s.items.size)
+                for (cp in s.items) {
+                    if (cp.item.id in ungrouped) groups.add(singleGroupOf(cp, mode, outing = true))
+                    else active.add(cp)
+                }
+                // 최소 4장 미만 세션은 추천·정리 대상이 아닌 낱장 컷
+                if (active.size < OutingSessions.MIN_SESSION_PHOTOS) {
+                    for (cp in active) groups.add(singleGroupOf(cp, mode, outing = true))
+                    continue
+                }
+                val k = OutingSessions.pickCount(pickPref, active.size)
+                val cands = active.map { cp ->
+                    OutingPicker.Candidate(
+                        item = cp.item.id,
+                        timeMs = cp.timeMs,
+                        score = PhotoScoring.outingPickScore(cp.features),
+                        dHash = cp.features.dHash,
+                        colorGrid = cp.features.colorGrid
+                    )
+                }
+                val pickIds = OutingPicker.pick(cands, k).mapTo(HashSet()) { cands[it].item }
+                val scored = active.map { cp -> scoredOf(cp, mode, outing = true) }
+                val picks = scored.filter { it.photo.id in pickIds }.sortedWith(scoreOrder)
+                val rest = scored.filter { it.photo.id !in pickIds }.sortedWith(scoreOrder)
+                kept.addAll(pickIds)
+                groups.add(
+                    PhotoGroupUi(
+                        photos = picks + rest,
+                        bestSharp = scored.maxOf { PhotoScoring.sharp(it.features, mode) },
+                        sessionKey = s.key,
+                        sessionTitle = s.title,
+                        sessionTimeLabel = s.timeLabel,
+                        sessionPlaceLabel = s.placeLabel,
+                        recommendedCount = picks.size.coerceAtLeast(1),
+                        isOutingSession = true
+                    )
+                )
+            }
+            for (g in groups) for (sp in g.photos) if (sp.photo.id in favorites) kept.add(sp.photo.id)
+            val multi = groups.filter { it.photos.size > 1 }
+                .sortedByDescending { g -> g.photos.maxOf { it.photo.dateTakenMs } }
+            val singles = groups.filter { it.photos.size == 1 }
+                .sortedByDescending { g -> g.photos[0].photo.dateTakenMs }
+            return GroupComputation(multi + singles, kept, items.size)
+        }
+
+        // ── 🎯 v1.4.1/v1.5.0 정밀 중복·연사 모드 (4중 게이트) ────────────────────
+        // 📍 시간·장소별이면 먼저 같은 날짜·2시간·800m(또는 GPS 없으면 30분) 세션으로 나누고
+        // '그 세션 안에서만' 유사 사진을 묶는다. 다른 장소·시간대 사진이 섞이는 현상을 원천 차단.
         val clusters: List<Pair<List<ClusteredPhoto<GalleryPhoto>>, SessionTag?>> =
             if (basis == GroupBasis.TIME_PLACE) {
                 val sessions = PhotoSessions.group(
@@ -831,20 +972,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 PhotoGrouping.clusterWithUngrouped(items, sens) { it.id in ungrouped }.map { it to null }
             }
         val scoredGroups = clusters.map { (cluster, tag) ->
-            val scored = cluster.map { cp ->
-                ScoredPhoto(
-                    photo = cp.item,
-                    features = cp.features,
-                    score = PhotoScoring.score(cp.features, mode),
-                    memorable = PhotoScoring.memorableScore(cp.features),
-                    mode = mode
-                )
-            }.sortedWith(
-                // 1순위: 귀엽고 추억이 될 만한 컷 → 그다음 모드 점수 → id
-                compareByDescending<ScoredPhoto> { it.memorable }
-                    .thenByDescending { it.score }
-                    .thenBy { it.photo.id }
-            )
+            val scored = cluster.map { cp -> scoredOf(cp, mode, outing = false) }.sortedWith(scoreOrder)
             val bestSharp = scored.maxOf { PhotoScoring.sharp(it.features, mode) }
             PhotoGroupUi(
                 scored,
@@ -866,13 +994,16 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         return GroupComputation(multi + singles, kept, items.size)
     }
 
-    /** 캐시된 특징으로 즉시 다시 채점·묶기 (모드/민감도/묶음기준 변경, 삭제 후, 캐시 복원, 그룹 풀기) */
+    /** 캐시된 특징으로 즉시 다시 채점·묶기 (모드/민감도/묶음기준/나들이 강도·추천 개수 변경, 삭제 후, 캐시 복원, 그룹 풀기) */
     private fun regroup() {
         regroupJob?.cancel()
         val snapshot = _state.value
         val mode = snapshot.mode
         val sens = snapshot.sensitivity
         val basis = snapshot.groupBasis
+        val groupingMode = snapshot.groupingMode
+        val outingStrength = snapshot.outingStrength
+        val pickPref = snapshot.pickPref
         val photos = snapshot.filteredPhotos
         val favorites = snapshot.favoriteIds
         val ungrouped = snapshot.ungroupedIds
@@ -892,12 +1023,14 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         regroupJob = viewModelScope.launch {
             val features = withContext(Dispatchers.Default) { collectFeatures(photos) }
             val comp = withContext(Dispatchers.Default) {
-                computeGroups(photos, mode, sens, features, favorites, ungrouped, basis)
+                computeGroups(photos, mode, sens, features, favorites, ungrouped, basis, groupingMode, outingStrength, pickPref)
             }
             var appliedPending = false
             _state.update { cur ->
                 when {
-                    cur.mode != mode || cur.sensitivity != sens || cur.groupBasis != basis -> cur
+                    cur.mode != mode || cur.sensitivity != sens || cur.groupBasis != basis ||
+                        cur.groupingMode != groupingMode || cur.outingStrength != outingStrength ||
+                        cur.pickPref != pickPref -> cur
                     comp.count == 0 -> cur.copy(
                         phase = Phase.NEEDS_SCAN,
                         restoredCount = 0,
@@ -933,7 +1066,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 }
             }
             val now = _state.value
-            if (now.phase == Phase.RESULT && now.mode == mode && now.sensitivity == sens && now.groupBasis == basis) {
+            if (now.phase == Phase.RESULT && now.mode == mode && now.sensitivity == sens && now.groupBasis == basis &&
+                now.groupingMode == groupingMode && now.outingStrength == outingStrength && now.pickPref == pickPref) {
                 if (appliedPending) pendingRestoreKept = null
                 analysisDone = true
                 analysisInProgress = false
@@ -979,6 +1113,19 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         _state.update { st -> st.copy(keptIds = st.keptIds + groupPhotoIds) }
         keptCustomized = true
         persistSession()
+    }
+
+    /** 🎈 v1.6.0 나들이 세션 '💛 추천 N장만 남기기' — 추천 컷 전부 + ⭐ 즐겨찾기를 남기고 나머지를 정리 후보로 */
+    fun keepPicks(groupPhotoIds: Set<Long>, pickIds: Set<Long>) {
+        if (groupPhotoIds.isEmpty()) return
+        _state.update { st ->
+            val protect = pickIds.filterTo(HashSet()) { it in groupPhotoIds } +
+                st.favoriteIds.filterTo(HashSet()) { it in groupPhotoIds }
+            st.copy(keptIds = (st.keptIds - groupPhotoIds) + protect)
+        }
+        keptCustomized = true
+        persistSession()
+        setMessage("💛 추천 컷 ${pickIds.count { it in groupPhotoIds }}장만 남기고 나머지 ${(groupPhotoIds.size - pickIds.count { it in groupPhotoIds }).coerceAtLeast(0)}장을 정리 후보로 골랐어요.")
     }
 
     /** ⭐ 즐겨찾기 토글 — 추가하면 남김 + 타임라인 선택 해제(삭제 대상에서 자동 보호) */

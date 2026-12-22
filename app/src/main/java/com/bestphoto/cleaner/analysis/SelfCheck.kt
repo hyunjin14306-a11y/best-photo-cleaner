@@ -8,10 +8,13 @@ import com.bestphoto.cleaner.data.GalleryPhoto
 import com.bestphoto.cleaner.data.Growth
 import com.bestphoto.cleaner.data.GrowthProfile
 import com.bestphoto.cleaner.data.GrowthProfileStore
+import com.bestphoto.cleaner.data.GroupingMode
 import com.bestphoto.cleaner.data.OnThisDay
+import com.bestphoto.cleaner.data.OutingStrength
 import com.bestphoto.cleaner.data.PersistedSession
 import com.bestphoto.cleaner.data.PhotoNote
 import com.bestphoto.cleaner.data.PhotoNotesStore
+import com.bestphoto.cleaner.data.PickCountPref
 import com.bestphoto.cleaner.data.SafeDeletePolicy
 import com.bestphoto.cleaner.data.Sensitivity
 import com.bestphoto.cleaner.data.SessionStore
@@ -1019,6 +1022,180 @@ object SelfCheck {
                     "📍 캐시 GPS 좌표 왕복·v1.4.1 하위 호환(v1.5.0)",
                     ok,
                     "왕복 lat/lon 일치=$roundOk · lat/lon 없는 옛 캐시→null=$oldOk · NaN/(0,0) 제거=$invalidOk · 좌표 포함 줄 ${line.length}바이트"
+                )
+            )
+        }
+
+        // 40) 🎈 v1.6.0 나들이·장소 세션 — 같은 날 2시간 동물원 GPS 200장 → 1개 세션 · 다중 베스트 8장 · 정리 후보 192장
+        run {
+            val zone = java.time.ZoneId.of("Asia/Seoul")
+            fun ms(h: Int, m: Int, s: Int = 0) = java.time.LocalDateTime.of(2026, 12, 20, h, m, s).atZone(zone).toInstant().toEpochMilli()
+            data class SP(val name: String, val t: Long, val lat: Double?, val lon: Double?, val score: Float, val dHash: Long)
+            // 서울대공원(경기 과천시 부근) 10:15~12:20 · 125분 동안 200장 — 공원 안을 조금씩 이동(반경 0.6km 이내)
+            val zoo = (0 until 200).map { i ->
+                val t = ms(10, 15) + i * 125L * 60_000L / 199
+                val lat = 37.4270 + ((i % 8) - 3.5) * 0.0012
+                val lon = 126.9870 + (((i / 8) % 8) - 3.5) * 0.0012
+                SP("Z$i", t, lat, lon, score = 50f + ((i * 37) % 45), dHash = 0x0F0F0F0F0F0F0000L + i.toLong() * 0x9E37L)
+            }
+            val sessions = OutingSessions.group(zoo, { it.t }, { it.lat }, { it.lon }, OutingStrength.RELAXED, zone)
+            val s = sessions.singleOrNull()
+            val pickN = OutingSessions.pickCount(PickCountPref.AUTO, zoo.size)
+            val cands = zoo.map { OutingPicker.Candidate(it.name, it.t, it.score, it.dHash, null) }
+            val pickedIdx = OutingPicker.pick(cands, pickN)
+            val pickedNames = pickedIdx.map { zoo[it].name }.toSet()
+            val keptIds = pickedNames.map { it.removePrefix("Z").toLong() }.toSet()   // 사진 id = 0..199
+            val allIds = zoo.indices.map { it.toLong() }
+            val cleanup = MemoryRecommendation.deleteCandidates(allIds, keptIds, emptySet())
+            val bestScore = zoo.maxOf { it.score }
+            val ok = s != null && s.size == 200 && s.recommendable && s.hasGps &&
+                s.title == "📍 경기 과천시 부근 · 10:15~12:20 (200장)" &&
+                pickN == 8 && pickedIdx.size == 8 && pickedIdx.toSet().size == 8 &&
+                zoo[pickedIdx.first()].score >= bestScore - 0.001f &&
+                keptIds.size == 8 && cleanup.size == 192 && cleanup.none { it in keptIds } &&
+                (0L..199L).all { it in keptIds || it in cleanup }
+            results.add(
+                Result(
+                    "🎈 나들이·장소 세션: 동물원 2시간 GPS 200장 → 1세션·추천 8장·정리 후보 192장(v1.6.0)",
+                    ok,
+                    "세션=${sessions.size}개·${s?.size}장 · 제목=${s?.title} · 자동 추천=${pickN}장(실제 ${pickedIdx.size}) · 최고점 추천 포함=${zoo[pickedIdx.firstOrNull() ?: 0].score >= bestScore - 0.001f} · 정리 후보 ${cleanup.size}장"
+                )
+            )
+        }
+
+        // 41) 🎈 v1.6.0 세션 분리 규칙 — 다른 날짜·2시간 갭·1.5km 거리·300장 상한·GPS 없음(45분 간격/2시간 총길이/최소 4장)
+        run {
+            val zone = java.time.ZoneId.of("Asia/Seoul")
+            fun ms(h: Int, m: Int, d: Int = 20) = java.time.LocalDateTime.of(2026, 12, d, h, m).atZone(zone).toInstant().toEpochMilli()
+            data class SP(val name: String, val t: Long, val lat: Double?, val lon: Double?)
+            val base = 37.4270 to 126.9870
+            // 같은 날 10:00 → 12:30 (150분 갭) → 분리 / 10:00 → 11:50 (110분) → 같은 세션
+            val gap150 = OutingSessions.fits(ms(10, 0), ms(10, 0), base.first, base.second, 1, ms(12, 30), base.first, base.second, OutingStrength.RELAXED, zone)
+            val gap110 = OutingSessions.fits(ms(10, 0), ms(10, 0), base.first, base.second, 1, ms(11, 50), base.first, base.second, OutingStrength.RELAXED, zone)
+            // GPS 1.5km 경계: 1.3km 이내 → 같은 세션 · 1.94km → 분리
+            val near13 = OutingSessions.fits(ms(10, 0), ms(10, 0), base.first, base.second, 1, ms(10, 5), base.first + 0.0117, base.second, OutingStrength.RELAXED, zone)
+            val far19 = OutingSessions.fits(ms(10, 0), ms(10, 0), base.first, base.second, 1, ms(10, 5), base.first + 0.0175, base.second, OutingStrength.RELAXED, zone)
+            // 다른 날짜 → 분리
+            val nextDay = OutingSessions.fits(ms(23, 30, 20), ms(23, 30, 20), base.first, base.second, 1, ms(0, 30, 21), base.first, base.second, OutingStrength.RELAXED, zone)
+            // 세션 300장 상한 (301장째는 새 세션)
+            val cap = OutingSessions.fits(ms(10, 0), ms(10, 1), base.first, base.second, 300, ms(10, 2), base.first, base.second, OutingStrength.RELAXED, zone)
+            val underCap = OutingSessions.fits(ms(10, 0), ms(10, 1), base.first, base.second, 299, ms(10, 2), base.first, base.second, OutingStrength.RELAXED, zone)
+            // 보통(1시간) 강도: 90분 갭 → 분리 · 50분 → 같은 세션
+            val normal90 = OutingSessions.fits(ms(10, 0), ms(10, 0), base.first, base.second, 1, ms(11, 30), base.first, base.second, OutingStrength.NORMAL, zone)
+            val normal50 = OutingSessions.fits(ms(10, 0), ms(10, 0), base.first, base.second, 1, ms(10, 50), base.first, base.second, OutingStrength.NORMAL, zone)
+            // GPS 없음: 10:00~11:50 42장(간격 10분 내) → 한 세션 · 50분 갭 → 분리 · 총 2시간 초과 → 분리
+            val noGps42 = (0 until 42).map { i -> SP("N$i", ms(10, 0) + i * 160_000L, null, null) }
+            val noGpsSessions = OutingSessions.group(noGps42, { it.t }, { it.lat }, { it.lon }, OutingStrength.RELAXED, zone)
+            val noGpsSingle = noGpsSessions.singleOrNull()
+            val noGpsTitle = noGpsSingle?.title ?: ""
+            val noGpsGap50 = OutingSessions.fits(ms(10, 0), ms(10, 0), null, null, 5, ms(10, 50), null, null, OutingStrength.RELAXED, zone)
+            val noGpsTotal125 = OutingSessions.fits(ms(10, 0), ms(12, 0), null, null, 5, ms(12, 5), null, null, OutingStrength.RELAXED, zone)
+            val noGpsTotal119 = OutingSessions.fits(ms(10, 0), ms(11, 50), null, null, 5, ms(11, 59), null, null, OutingStrength.RELAXED, zone)
+            // 최소 4장: 3장 → recommendable=false · 4장 → true
+            val three = (0 until 3).map { i -> SP("T$i", ms(10, 0) + i * 60_000L, base.first, base.second) }
+            val four = (0 until 4).map { i -> SP("F$i", ms(10, 0) + i * 60_000L, base.first, base.second) }
+            val s3 = OutingSessions.group(three, { it.t }, { it.lat }, { it.lon }, OutingStrength.RELAXED, zone).single()
+            val s4 = OutingSessions.group(four, { it.t }, { it.lat }, { it.lon }, OutingStrength.RELAXED, zone).single()
+            // 날짜가 다르면 grouping에서도 2개 세션
+            val twoDays = listOf(SP("D1", ms(23, 30, 20), base.first, base.second), SP("D2", ms(0, 30, 21), base.first, base.second))
+            val daySplit = OutingSessions.group(twoDays, { it.t }, { it.lat }, { it.lon }, OutingStrength.RELAXED, zone).size == 2
+            val ok = !gap150 && gap110 && near13 && !far19 && !nextDay && !cap && underCap &&
+                !normal90 && normal50 && noGpsSessions.size == 1 && noGpsSingle?.size == 42 &&
+                noGpsTitle == "🕒 12월 20일 오전 나들이 · 10:00~11:49 (42장)" &&
+                !noGpsGap50 && !noGpsTotal125 && noGpsTotal119 && !s3.recommendable && s4.recommendable && daySplit
+            results.add(
+                Result(
+                    "🎈 나들이 세션 분리: 날짜·2시간·1.5km·300장 상한·GPS없음 45분/2시간·최소 4장(v1.6.0)",
+                    ok,
+                    "150분=$gap150/110분=$gap110 · 1.3km=$near13/1.94km=$far19 · 다른날=${!nextDay} · 300장상한=${!cap}·299=${underCap} · 보통90분=$normal90/50분=$normal50 · GPS없음 42장→${noGpsSessions.size}세션=${noGpsTitle} · 50분갭=${!noGpsGap50} · 총125분=${!noGpsTotal125} · 3장=${s3.recommendable}/4장=${s4.recommendable}"
+                )
+            )
+        }
+
+        // 42) 🎈 v1.6.0 다중 베스트 선정 — 자동 추천 개수 표 · 수동 1/3/5장 · 비슷한 컷 분산 · 밝고 귀엽게 나온 컷 우선
+        run {
+            val tableOk = OutingSessions.autoPickCount(4) == 1 && OutingSessions.autoPickCount(6) == 1 &&
+                OutingSessions.autoPickCount(7) == 2 && OutingSessions.autoPickCount(10) == 2 &&
+                OutingSessions.autoPickCount(11) == 3 && OutingSessions.autoPickCount(30) == 3 &&
+                OutingSessions.autoPickCount(31) == 5 && OutingSessions.autoPickCount(80) == 5 &&
+                OutingSessions.autoPickCount(81) == 8 && OutingSessions.autoPickCount(200) == 8 &&
+                OutingSessions.autoPickCount(201) == 10 && OutingSessions.autoPickCount(500) == 10 &&
+                OutingSessions.autoPickCount(3) == 0
+            val prefOk = OutingSessions.pickCount(PickCountPref.ONE, 42) == 1 &&
+                OutingSessions.pickCount(PickCountPref.THREE, 42) == 3 &&
+                OutingSessions.pickCount(PickCountPref.FIVE, 42) == 5 &&
+                OutingSessions.pickCount(PickCountPref.FIVE, 4) == 4 &&
+                OutingSessions.pickCount(PickCountPref.ONE, 3) == 0
+            // 비슷한 컷 분산: 점수 95인 동일 장면 4장 + 조금 낮은(90~70) 다른 장면 8장 → 상위 3장은 같은 장면에서 1장만
+            val dupTime = 1_797_000_000_000L
+            val cands = ArrayList<OutingPicker.Candidate<String>>()
+            for (i in 0 until 4) cands.add(OutingPicker.Candidate("dup$i", dupTime + i * 1_000L, 95f, 0x0F0F0F0F0F0F0F0FL, null))
+            for (i in 0 until 8) cands.add(
+                OutingPicker.Candidate(
+                    "div$i",
+                    dupTime + (i + 1) * 10 * 60_000L,
+                    90f - i * 2.5f,
+                    0xFFL shl (i * 8),
+                    sceneGrid(100f, 80f, 60f)
+                )
+            )
+            val top3 = OutingPicker.pick(cands, 3)
+            val topNames = top3.map { cands[it].item }
+            val dupPicked = topNames.count { it.startsWith("dup") }
+            val diversityOk = top3.size == 3 && dupPicked == 1 && topNames.toSet().size == 3
+            // 밝고·선명하고·웃는 인물 컷이 어둡고 흔들린 컷보다 위
+            val bright = baseFeatures(hasFace = true, sharp = 0.85f, smileAvg = 0.85f, eyeOpenAvg = 0.9f, faceAreaRatio = 0.16f, warmth = 0.7f)
+                .copy(expo = 0.9f)
+            val dark = baseFeatures(hasFace = true, sharp = 0.10f, smileAvg = 0.1f, eyeOpenAvg = 0.15f, faceAreaRatio = 0.16f, warmth = 0.2f)
+                .copy(expo = 0.25f)
+            val sBright = PhotoScoring.outingPickScore(bright)
+            val sDark = PhotoScoring.outingPickScore(dark)
+            val scoreOk = sBright > sDark + 25f && sBright in 0f..100f && sDark in 0f..100f
+            results.add(
+                Result(
+                    "🎈 다중 베스트 선정: 자동 개수표·수동 1/3/5장·장면 분산·밝고 귀엽게(v1.6.0)",
+                    tableOk && prefOk && diversityOk && scoreOk,
+                    "자동표=$tableOk · 수동=$prefOk · 3장 뽑기 ${topNames}(중복장면 ${dupPicked}장) · 밝고웃는컷=${fmt(sBright)} vs 어둡고흔들=${fmt(sDark)}"
+                )
+            )
+        }
+
+        // 43) 🎈 v1.6.0 모드 전환·정밀 게이트 유지·세션 저장 왕복 (v3 형식 + v2 하위 호환)
+        run {
+            val modeDefault = GroupingMode.fromKey(null) == GroupingMode.OUTING
+            val strengthDefault = OutingStrength.fromKey(null) == OutingStrength.RELAXED
+            val prefDefault = PickCountPref.fromKey(null) == PickCountPref.AUTO
+            val keysOk = GroupingMode.fromKey("precise") == GroupingMode.PRECISE &&
+                OutingStrength.fromKey("normal") == OutingStrength.NORMAL &&
+                PickCountPref.fromKey("five") == PickCountPref.FIVE
+            // 정밀 4중 게이트 유지: 같은 시각·같은 dHash라도 인물 유무가 다르면 절대 묶지 않는다
+            val faceF = baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL, hasFace = true)
+            val noFaceF = baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL, hasFace = false)
+            val gateFace = PhotoGrouping.isMatch(faceF, 1_000_000L, 4000, 3000, noFaceF, 1_000_000L, 4000, 3000, Sensitivity.NORMAL)
+            val gateSame = PhotoGrouping.isMatch(faceF, 1_000_000L, 4000, 3000, faceF, 1_000_000L, 4000, 3000, Sensitivity.NORMAL)
+            // 다른 색감(야외 vs 실내)도 정밀 게이트에서 걸러진다
+            val outdoor = baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL, colorGrid = sceneGrid(120f, 160f, 90f, 5f))
+            val indoor = baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL, colorGrid = sceneGrid(40f, 40f, 45f, 5f))
+            val gateColor = PhotoGrouping.isMatch(outdoor, 1_000_000L, 4000, 3000, indoor, 1_000_000L, 4000, 3000, Sensitivity.NORMAL)
+            val preciseOk = !gateFace && gateSame && !gateColor
+            // 세션 v3 저장 왕복
+            val saved = PersistedSession(
+                version = 3, groupingMode = "precise", outingStrength = "normal", pickPref = "five"
+            )
+            val back = SessionStore.parse(SessionStore.encode(saved))
+            val roundOk = back != null && back.groupingMode == "precise" && back.outingStrength == "normal" && back.pickPref == "five"
+            // v2 세션(새 필드 없음) → 나들이·느슨·자동 기본값
+            val oldV2 = SessionStore.encode(saved.copy(version = 2))
+                .replace(Regex(",\\s*\"groupingMode\":\"[a-z]+\""), "")
+                .replace(Regex(",\\s*\"outingStrength\":\"[a-z]+\""), "")
+                .replace(Regex(",\\s*\"pickPref\":\"[a-z]+\""), "")
+            val old = SessionStore.parse(oldV2)
+            val oldOk = old != null && old.groupingMode == "outing" && old.outingStrength == "relaxed" && old.pickPref == "auto"
+            results.add(
+                Result(
+                    "🎈 모드 전환·정밀 게이트 유지·세션 v3 저장 왕복(v1.6.0)",
+                    modeDefault && strengthDefault && prefDefault && keysOk && preciseOk && roundOk && oldOk,
+                    "기본값(나들이·느슨·자동)=${modeDefault && strengthDefault && prefDefault} · 키 전환=$keysOk · 정밀게이트(인물유무=$gateFace 차단·같은컷=$gateSame·색상차=$gateColor 차단)=$preciseOk · v3 왕복=$roundOk · v2→기본값=$oldOk"
                 )
             )
         }

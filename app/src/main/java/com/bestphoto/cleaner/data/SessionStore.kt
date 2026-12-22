@@ -13,8 +13,8 @@ import java.nio.charset.StandardCharsets
  * - 분석 진행/완료 여부 (앱을 나가도 분석을 이어서 재개하기 위함)
  */
 data class PersistedSession(
-    /** 저장 형식 버전 (v1 = v1.4.1 이전, v2 = v1.5.0 이후 — 기본 묶음 기준이 📍 시간·장소별로 변경) */
-    val version: Int = 2,
+    /** 저장 형식 버전 (v1 = v1.4.1 이전, v2 = v1.5.0, v3 = v1.6.0 — 나들이·장소 세션/정밀 모드·추천 개수 추가) */
+    val version: Int = 3,
     val tab: String = "MEMORY",
     val mode: String = "person",
     val sensitivity: String = "normal",
@@ -38,7 +38,13 @@ data class PersistedSession(
     /** 🚫 정리 제외 폴더(bucketName) — 이 폴더의 사진은 추천·삭제 대상에서 완전히 빠진다 */
     val excludedBuckets: List<String> = emptyList(),
     /** 🕒 타임라인 묶기 단위: day / month / year (v1.4.0) */
-    val timelineUnit: String = "day"
+    val timelineUnit: String = "day",
+    /** v1.6.0 스마트 묶기 모드: outing / precise (기본 outing = 🎈 나들이·장소 세션) */
+    val groupingMode: String = "outing",
+    /** v1.6.0 나들이 세션 강도: relaxed / normal */
+    val outingStrength: String = "relaxed",
+    /** v1.6.0 세션당 추천 컷 수: auto / one / three / five */
+    val pickPref: String = "auto"
 )
 
 /** 세션 상태를 앱 내부 저장소(context.filesDir/photo_session.json)에만 저장한다. */
@@ -71,7 +77,7 @@ class SessionStore(context: Context) {
 
     companion object {
         const val FILE_NAME = "photo_session.json"
-        private const val FORMAT_VERSION = 2
+        private const val FORMAT_VERSION = 3
         private const val OLDEST_SUPPORTED = 1
 
         private fun longArray(ids: Collection<Long>): JSONArray {
@@ -107,6 +113,9 @@ class SessionStore(context: Context) {
             o.put("yearFilter", s.yearFilter)
             o.put("excludedBuckets", JSONArray(s.excludedBuckets))
             o.put("timelineUnit", s.timelineUnit)
+            o.put("groupingMode", s.groupingMode)
+            o.put("outingStrength", s.outingStrength)
+            o.put("pickPref", s.pickPref)
             return o.toString()
         }
 
@@ -137,7 +146,10 @@ class SessionStore(context: Context) {
                         val arr = o.optJSONArray("excludedBuckets") ?: JSONArray()
                         (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotEmpty() } }
                     }.getOrDefault(emptyList()),
-                    timelineUnit = o.optString("timelineUnit", "day").takeIf { it.isNotEmpty() } ?: "day"
+                    timelineUnit = o.optString("timelineUnit", "day").takeIf { it.isNotEmpty() } ?: "day",
+                    groupingMode = o.optString("groupingMode", "outing").takeIf { it.isNotEmpty() } ?: "outing",
+                    outingStrength = o.optString("outingStrength", "relaxed").takeIf { it.isNotEmpty() } ?: "relaxed",
+                    pickPref = o.optString("pickPref", "auto").takeIf { it.isNotEmpty() } ?: "auto"
                 )
             }
         } catch (_: Throwable) {

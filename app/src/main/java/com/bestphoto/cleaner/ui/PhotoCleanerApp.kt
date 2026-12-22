@@ -133,10 +133,13 @@ import com.bestphoto.cleaner.data.GalleryPhoto
 import com.bestphoto.cleaner.data.Growth
 import com.bestphoto.cleaner.data.GrowthProfile
 import com.bestphoto.cleaner.data.GroupBasis
+import com.bestphoto.cleaner.data.GroupingMode
 import com.bestphoto.cleaner.data.OnThisDay
 import com.bestphoto.cleaner.data.OnThisDayMoment
+import com.bestphoto.cleaner.data.OutingStrength
 import com.bestphoto.cleaner.data.PhotoNote
 import com.bestphoto.cleaner.data.PhotoNotesStore
+import com.bestphoto.cleaner.data.PickCountPref
 import com.bestphoto.cleaner.data.Sensitivity
 import com.bestphoto.cleaner.data.ShootMode
 import com.bestphoto.cleaner.data.SwipeAction
@@ -2079,24 +2082,47 @@ private data class MemorySection(
     val title: String,
     val subtitle: String,
     val multi: List<PhotoGroupUi>,
-    val singles: List<ScoredPhoto>
+    val singles: List<ScoredPhoto>,
+    val latestMs: Long = 0L
 ) {
     val totalPhotos: Int get() = multi.sumOf { it.photos.size } + singles.size
 }
 
-/** 추억 추천 그룹을 시간·장소별 세션 / 날짜별 / 폴더(앨범)별 섹션으로 묶는다 (순수 계산) */
-private fun buildMemorySections(groups: List<PhotoGroupUi>, basis: GroupBasis): List<MemorySection> {
+/**
+ * 추억 추천 그룹을 섹션으로 묶는다 (순수 계산)
+ * - 🎈 나들이·장소 세션 모드(v1.6.0): 세션 하나가 한 섹션 — 제목 `📍 장소 · 10:15~12:20 (84장)`,
+ *   부제 `💛 추천 8장 · 정리 후보 76장`. 4장 미만 낱장 컷은 날짜별로 모아 '정리 대상 아님'으로 보여 준다.
+ * - 🎯 정밀 모드: 기존 시간·장소별 / 날짜별 / 폴더(앨범)별 섹션.
+ */
+private fun buildMemorySections(
+    groups: List<PhotoGroupUi>,
+    basis: GroupBasis,
+    groupingMode: GroupingMode = GroupingMode.PRECISE,
+    keptIds: Set<Long> = emptySet(),
+    favoriteIds: Set<Long> = emptySet()
+): List<MemorySection> {
     class Acc(val title: String) {
         val multi = ArrayList<PhotoGroupUi>()
         val singles = ArrayList<ScoredPhoto>()
         var total = 0
+        var latestMs = 0L
+        var outingSession = false
+        var outingSingles = false
     }
     val map = LinkedHashMap<String, Acc>()
     for (g in groups) {
         val first = g.photos.first().photo
         val key: String
         val title: String
-        when (basis) {
+        if (groupingMode == GroupingMode.OUTING) {
+            if (g.isOutingSession) {
+                key = g.sessionKey ?: Timeline.dateKeyOf(first.dateTakenMs)
+                title = g.sessionTitle ?: Timeline.dateTitleOf(first.dateTakenMs)
+            } else {
+                key = "single-" + Timeline.dateKeyOf(first.dateTakenMs)
+                title = "🕒 ${Timeline.dateTitleOf(first.dateTakenMs)} · 낱장 컷"
+            }
+        } else when (basis) {
             GroupBasis.TIME_PLACE -> {
                 // v1.5.0 — 같은 날짜·시간·장소 세션끼리만 한 섹션으로 묶인다
                 key = g.sessionKey ?: Timeline.dateKeyOf(first.dateTakenMs)
@@ -2114,25 +2140,42 @@ private fun buildMemorySections(groups: List<PhotoGroupUi>, basis: GroupBasis): 
         val acc = map.getOrPut(key) { Acc(title) }
         if (g.photos.size > 1) acc.multi.add(g) else acc.singles.add(g.photos.first())
         acc.total += g.photos.size
+        val maxMs = g.photos.maxOf { it.photo.dateTakenMs }
+        if (maxMs > acc.latestMs) acc.latestMs = maxMs
+        if (groupingMode == GroupingMode.OUTING) {
+            if (g.isOutingSession) acc.outingSession = true else acc.outingSingles = true
+        }
     }
     val sections = map.map { (key, acc) ->
-        val sub = buildString {
-            append("사진 ${acc.total}장")
-            if (acc.multi.isNotEmpty()) append(" · 비슷한 묶음 ${acc.multi.size}개")
-            if (acc.singles.isNotEmpty()) append(" · 낱장 ${acc.singles.size}장")
+        val sub = when {
+            acc.outingSession -> {
+                val kept = acc.multi.sumOf { g -> g.photos.count { it.photo.id in keptIds || it.photo.id in favoriteIds } }
+                val del = acc.multi.sumOf { it.photos.size } - kept
+                "💛 추천 ${kept}장 · 정리 후보 ${del}장"
+            }
+            acc.outingSingles -> "사진 ${acc.total}장 · 정리 대상 아님 (4장 미만 세션은 묶지 않아요)"
+            else -> buildString {
+                append("사진 ${acc.total}장")
+                if (acc.multi.isNotEmpty()) append(" · 비슷한 묶음 ${acc.multi.size}개")
+                if (acc.singles.isNotEmpty()) append(" · 낱장 ${acc.singles.size}장")
+            }
         }
-        MemorySection(key, acc.title, sub, acc.multi, acc.singles)
+        MemorySection(key, acc.title, sub, acc.multi, acc.singles, acc.latestMs)
     }
-    return when (basis) {
-        GroupBasis.TIME_PLACE -> sections.sortedWith(
+    return when {
+        groupingMode == GroupingMode.OUTING -> sections.sortedWith(
+            compareBy<MemorySection> { if (it.key.startsWith(Timeline.UNKNOWN_KEY)) 1 else 0 }
+                .thenByDescending { it.latestMs }
+        )
+        basis == GroupBasis.TIME_PLACE -> sections.sortedWith(
             compareBy<MemorySection> { if (it.key.startsWith(Timeline.UNKNOWN_KEY)) 1 else 0 }
                 .thenByDescending { it.key }
         )
-        GroupBasis.DATE -> sections.sortedWith(
+        basis == GroupBasis.DATE -> sections.sortedWith(
             compareBy<MemorySection> { if (it.key == Timeline.UNKNOWN_KEY) 1 else 0 }
                 .thenByDescending { it.key }
         )
-        GroupBasis.FOLDER -> sections.sortedByDescending { it.totalPhotos }
+        else -> sections.sortedByDescending { it.totalPhotos }
     }
 }
 
@@ -2183,7 +2226,9 @@ private fun MemoryTabContent(
     val progressPct = if (groupPhotoCount > 0) (keptCount * 100f / groupPhotoCount).roundToInt().coerceIn(0, 100) else 0
     val today = LocalDate.now()
     // 달력에서 고른 날짜가 있으면 그 날 사진이 든 묶음만 보여 준다
-    val sections = remember(state.groups, state.groupBasis, selectedDateKey) {
+    val sections = remember(
+        state.groups, state.groupBasis, state.groupingMode, selectedDateKey, state.keptIds, state.favoriteIds
+    ) {
         val groups = if (selectedDateKey == null) state.groups else state.groups.mapNotNull { g ->
             val ps = g.photos.filter { Timeline.dateKeyOf(it.photo.dateTakenMs) == selectedDateKey }
             if (ps.isEmpty()) null else PhotoGroupUi(
@@ -2192,10 +2237,12 @@ private fun MemoryTabContent(
                 sessionKey = g.sessionKey,
                 sessionTitle = g.sessionTitle,
                 sessionTimeLabel = g.sessionTimeLabel,
-                sessionPlaceLabel = g.sessionPlaceLabel
+                sessionPlaceLabel = g.sessionPlaceLabel,
+                recommendedCount = g.recommendedCount.coerceAtMost(ps.size),
+                isOutingSession = g.isOutingSession
             )
         }
-        buildMemorySections(groups, state.groupBasis)
+        buildMemorySections(groups, state.groupBasis, state.groupingMode, state.keptIds, state.favoriteIds)
     }
     val columns = state.viewSize.columns
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
@@ -2275,6 +2322,10 @@ private fun MemoryTabContent(
 
         if (state.phase == Phase.RESULT) {
             if (!photoOnly) {
+                // 🎈 v1.6.0 상단 간편 조절 칩: 느슨하게(하루/2시간) · 보통(1시간) · 정밀(중복·연사) + 세션당 추천 개수
+                item(key = "quick-chips") {
+                    GroupingQuickChips(state = state, viewModel = viewModel)
+                }
                 item(key = "summary") {
                     SummaryCard(
                         state = state,
@@ -2320,44 +2371,59 @@ private fun MemoryTabContent(
                                     modifier = Modifier.padding(12.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text(
-                                        "비슷한 사진 묶음 기준",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .horizontalScroll(rememberScrollState()),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        GroupBasis.entries.forEach { b ->
-                                            FilterChip(
-                                                selected = state.groupBasis == b,
-                                                onClick = { viewModel.setGroupBasis(b) },
-                                                label = {
-                                                    Text(
-                                                        b.shortLabel,
-                                                        fontSize = 12.sp,
-                                                        maxLines = 1,
-                                                        softWrap = false
-                                                    )
-                                                }
-                                            )
+                                    if (state.groupingMode == GroupingMode.PRECISE) {
+                                        Text(
+                                            "비슷한 사진 묶음 기준 (🎯 정밀 모드)",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            GroupBasis.entries.forEach { b ->
+                                                FilterChip(
+                                                    selected = state.groupBasis == b,
+                                                    onClick = { viewModel.setGroupBasis(b) },
+                                                    label = {
+                                                        Text(
+                                                            b.shortLabel,
+                                                            fontSize = 12.sp,
+                                                            maxLines = 1,
+                                                            softWrap = false
+                                                        )
+                                                    }
+                                                )
+                                            }
                                         }
+                                        Text(
+                                            when (state.groupBasis) {
+                                                GroupBasis.TIME_PLACE ->
+                                                    "📍 같은 날짜 · 2시간 이내 · 같은 장소(800m 이내, GPS 없으면 30분) 사진 세션 안에서만 비슷한 사진을 묶고 추천 컷을 골라요."
+                                                GroupBasis.DATE -> "📅 같은 날짜 사진 안에서 비슷한 사진을 묶어요."
+                                                GroupBasis.FOLDER -> "📁 같은 폴더(앨범) 안에서 비슷한 사진을 묶어요."
+                                            },
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            lineHeight = 16.sp
+                                        )
+                                    } else {
+                                        Text(
+                                            "🎈 나들이·장소 세션 모드 (기본)",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            "📍 같은 날짜 · 같은 장소(GPS 1.5km 이내) · 2시간 이내로 이어진 대량 사진을 한 세션으로 묶고, 밝고 선명하고 귀엽게 나온 베스트 컷을 여러 장 추천해요. 세션 모양·추천 개수는 위 상단 칩에서 바로 바꿔요.",
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            lineHeight = 16.sp
+                                        )
                                     }
-                                    Text(
-                                        when (state.groupBasis) {
-                                            GroupBasis.TIME_PLACE ->
-                                                "📍 같은 날짜 · 2시간 이내 · 같은 장소(800m 이내, GPS 없으면 30분) 사진 세션 안에서만 비슷한 사진을 묶고 추천 컷을 골라요."
-                                            GroupBasis.DATE -> "📅 같은 날짜 사진 안에서 비슷한 사진을 묶어요."
-                                            GroupBasis.FOLDER -> "📁 같은 폴더(앨범) 안에서 비슷한 사진을 묶어요."
-                                        },
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        lineHeight = 16.sp
-                                    )
                                     // 📍 v1.5.0 휴지통 복원 버튼 (설정 안에서도 한 번 누를 수 있게)
                                     OutlinedButton(
                                         onClick = onOpenTrash,
@@ -2427,22 +2493,81 @@ private fun MemoryTabContent(
                 item(key = "sec-${section.key}") {
                     MemorySectionHeader(section)
                 }
-                itemsIndexed(
-                    items = section.multi,
-                    key = { _, g -> "g-${g.photos.first().photo.id}" }
-                ) { _, group ->
-                    GroupCard(
-                        group = group,
-                        state = state,
-                        columns = columns,
-                        onOpen = { photoId -> onOpenCompare(group.photos.first().photo.id, photoId) },
-                        onCompareSideBySide = { onOpenCompareSideBySide(group.photos.first().photo.id) },
-                        onToggleKeep = viewModel::toggleKeep,
-                        onToggleFavorite = viewModel::toggleFavorite,
-                        onKeepOnly = { photoId, ids -> viewModel.keepOnly(photoId, ids) },
-                        onKeepAll = viewModel::keepAllInGroup,
-                        onUngroup = viewModel::ungroupPhotos
-                    )
+                section.multi.forEachIndexed { gi, group ->
+                    if (group.isOutingSession) {
+                        // 🎈 v1.6.0 나들이 세션 카드: 추천 컷(최대 10장)은 카드 안에, 수십~수백 장 정리 후보는
+                        // LazyColumn 아이템으로 나누어 스크롤해도 무겁지 않게 보여 준다.
+                        val groupKey = group.photos.first().photo.id
+                        item(key = "sg-${section.key}-$gi") {
+                            OutingSessionHeaderCard(
+                                group = group,
+                                state = state,
+                                columns = columns,
+                                onOpen = { photoId -> onOpenCompare(groupKey, photoId) },
+                                onToggleKeep = viewModel::toggleKeep,
+                                onToggleFavorite = viewModel::toggleFavorite,
+                                onKeepAll = viewModel::keepAllInGroup,
+                                onKeepPicks = { ids, picks -> viewModel.keepPicks(ids, picks) }
+                            )
+                        }
+                        val candidates = group.photos.drop(group.recommendedCount.coerceIn(1, group.photos.size))
+                        if (candidates.isNotEmpty()) {
+                            item(key = "sh-${section.key}-$gi") {
+                                Text(
+                                    "🧹 정리 후보 ${candidates.size}장 — 탭해서 '남김'으로 바꾸거나, 눌러서 크게 비교해 보세요",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 2.dp)
+                                )
+                            }
+                            itemsIndexed(
+                                items = candidates.chunked(columns),
+                                key = { ri, row -> "sc-${section.key}-$gi-$ri-${row.first().photo.id}" }
+                            ) { _, row ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    row.forEach { sp ->
+                                        val fid = sp.photo.id
+                                        MemoryPhotoTile(
+                                            scored = sp,
+                                            kept = fid in state.keptIds || fid in state.favoriteIds,
+                                            favorite = fid in state.favoriteIds,
+                                            columns = columns,
+                                            onClick = { onOpenCompare(groupKey, fid) },
+                                            onToggleKeep = { viewModel.toggleKeep(fid) },
+                                            onToggleFavorite = { viewModel.toggleFavorite(fid) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+                                }
+                            }
+                        }
+                        item(key = "sf-${section.key}-$gi") {
+                            OutingSessionFooter(
+                                onCompareSideBySide = { onOpenCompareSideBySide(groupKey) },
+                                onUngroup = { viewModel.ungroupPhotos(group.photoIds) }
+                            )
+                        }
+                    } else {
+                        item(key = "g-${group.photos.first().photo.id}") {
+                            GroupCard(
+                                group = group,
+                                state = state,
+                                columns = columns,
+                                onOpen = { photoId -> onOpenCompare(group.photos.first().photo.id, photoId) },
+                                onCompareSideBySide = { onOpenCompareSideBySide(group.photos.first().photo.id) },
+                                onToggleKeep = viewModel::toggleKeep,
+                                onToggleFavorite = viewModel::toggleFavorite,
+                                onKeepOnly = { photoId, ids -> viewModel.keepOnly(photoId, ids) },
+                                onKeepAll = viewModel::keepAllInGroup,
+                                onUngroup = viewModel::ungroupPhotos
+                            )
+                        }
+                    }
                 }
                 if (section.singles.isNotEmpty()) {
                     item(key = "singles-h-${section.key}") {
@@ -2491,7 +2616,7 @@ private fun MemorySectionHeader(section: MemorySection) {
             fontWeight = FontWeight.ExtraBold,
             fontSize = 18.sp,
             color = MaterialTheme.colorScheme.onBackground,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
         Text(
@@ -3081,6 +3206,285 @@ private fun RoundToggle(
                 fontSize = fontSize.sp,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 1
+            )
+        }
+    }
+}
+
+/** 🎈 v1.6.0 상단 간편 조절 칩 — 나들이 강도(느슨하게/보통/정밀) + 세션당 추천 개수 (가로 스크롤: 큰 글꼴에서도 안 잘림) */
+@Composable
+private fun GroupingQuickChips(state: UiState, viewModel: PhotoCleanerViewModel) {
+    val outing = state.groupingMode == GroupingMode.OUTING
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                "스마트 묶기 강도",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutingStrength.entries.forEach { st ->
+                    FilterChip(
+                        selected = outing && state.outingStrength == st,
+                        onClick = { viewModel.setOutingStrength(st) },
+                        label = {
+                            Text(st.shortLabel, fontSize = 12.sp, maxLines = 1, softWrap = false)
+                        }
+                    )
+                }
+                FilterChip(
+                    selected = !outing,
+                    onClick = { viewModel.setGroupingMode(GroupingMode.PRECISE) },
+                    label = {
+                        Text("🎯 정밀 (중복·연사)", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                    }
+                )
+            }
+            if (outing) {
+                Text(
+                    "세션당 추천 컷 수",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PickCountPref.entries.forEach { pref ->
+                        FilterChip(
+                            selected = state.pickPref == pref,
+                            onClick = { viewModel.setPickPref(pref) },
+                            label = {
+                                Text(
+                                    if (pref == PickCountPref.AUTO) "자동 (장수 비례)" else pref.label,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        )
+                    }
+                }
+                Text(
+                    state.outingStrength.desc,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 16.sp
+                )
+                Text(
+                    "추천 자동 기준: 4~6장→1 · 7~10장→2 · 11~30장→3 · 31~80장→5 · 81~200장→8 · 201장 이상→10장",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 15.sp
+                )
+            } else {
+                Text(
+                    "🎯 정밀 모드 — 방향·인물 유무·4×4 색상·시간 창 4중 게이트로 거의 똑같은 중복·연사 컷만 묶어요. 묶음 기준과 민감도는 ⚙ 설정에서 바꿀 수 있어요.",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 16.sp
+                )
+            }
+        }
+    }
+}
+
+/** 🎈 v1.6.0 나들이 세션 카드 앞부분 — 세션 요약 + 선택 칩 + 추천 컷(최대 10장) */
+@Composable
+private fun OutingSessionHeaderCard(
+    group: PhotoGroupUi,
+    state: UiState,
+    columns: Int,
+    onOpen: (Long) -> Unit,
+    onToggleKeep: (Long) -> Unit,
+    onToggleFavorite: (Long) -> Unit,
+    onKeepAll: (Set<Long>) -> Unit,
+    onKeepPicks: (Set<Long>, Set<Long>) -> Unit
+) {
+    val ids = remember(group) { group.photoIds }
+    val picks = remember(group) { group.recommendedPhotos }
+    val pickIds = remember(group) { picks.mapTo(HashSet()) { it.photo.id } }
+    val candidates = remember(group) { group.photos.drop(picks.size) }
+    val keptInGroup = group.photos.count { it.photo.id in state.keptIds || it.photo.id in state.favoriteIds }
+    val delInGroup = group.photos.size - keptInGroup
+    val allKept = delInGroup == 0
+    val picksOnly = candidates.isNotEmpty() &&
+        candidates.none { it.photo.id in state.keptIds || it.photo.id in state.favoriteIds }
+
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "🎈 나들이 세션 · 사진 ${group.photos.size}장",
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 16.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(6.dp))
+                val pillBg = if (!allKept) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.tertiaryContainer
+                val pillFg = if (!allKept) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onTertiaryContainer
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(pillBg)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        if (allKept) "🙆 모두 남김" else "💛 추천 ${keptInGroup}장 · 정리 후보 ${delInGroup}장",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = pillFg,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                GroupChoiceChip(
+                    label = "💛 추천만 남김",
+                    selected = picksOnly,
+                    onClick = { onKeepPicks(ids, pickIds) },
+                    modifier = Modifier.weight(1f)
+                )
+                GroupChoiceChip(
+                    label = "🙆 모두 남김",
+                    selected = allKept,
+                    onClick = { onKeepAll(ids) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Text(
+                when {
+                    allKept -> "이 세션은 모두 남겨요. 정리하는 사진이 없어요."
+                    picksOnly -> "💛 추천 컷 ${picks.size}장만 남기고 나머지 ${candidates.size}장을 정리 후보로 골랐어요."
+                    else -> "직접 고르는 중 — 사진의 '✓ 남김 / 정리' 배지를 눌러 바꿀 수 있어요."
+                },
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                lineHeight = 16.sp
+            )
+
+            val topPick = picks.first()
+            val topKept = topPick.photo.id in state.keptIds || topPick.photo.id in state.favoriteIds
+            RecommendedPhotoCard(
+                scored = topPick,
+                sharpest = isSharpest(topPick, group.bestSharp, state.mode),
+                kept = topKept,
+                favorite = topPick.photo.id in state.favoriteIds,
+                onClick = { onOpen(topPick.photo.id) },
+                onToggleKeep = { onToggleKeep(topPick.photo.id) },
+                onToggleFavorite = { onToggleFavorite(topPick.photo.id) }
+            )
+
+            if (picks.size > 1) {
+                Text(
+                    "💛 추천 컷 ${picks.size}장 — 밝고 또렷하고 표정 좋은 베스트 컷",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                picks.drop(1).chunked(columns).forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        row.forEach { sp ->
+                            val fid = sp.photo.id
+                            MemoryPhotoTile(
+                                scored = sp,
+                                kept = fid in state.keptIds || fid in state.favoriteIds,
+                                favorite = fid in state.favoriteIds,
+                                columns = columns,
+                                onClick = { onOpen(fid) },
+                                onToggleKeep = { onToggleKeep(fid) },
+                                onToggleFavorite = { onToggleFavorite(fid) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 🎈 v1.6.0 나들이 세션 카드 끝 — ⚖ 나란히 비교 · 🔓 그룹 풀기 */
+@Composable
+private fun OutingSessionFooter(
+    onCompareSideBySide: () -> Unit,
+    onUngroup: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val cmpShape = RoundedCornerShape(999.dp)
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 34.dp)
+                .clip(cmpShape)
+                .background(MaterialTheme.colorScheme.primaryContainer)
+                .clickable(onClick = onCompareSideBySide)
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Text(
+                "⚖ 나란히 비교",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        val unlockShape = RoundedCornerShape(999.dp)
+        Row(
+            modifier = Modifier
+                .heightIn(min = 34.dp)
+                .clip(unlockShape)
+                .border(1.dp, MaterialTheme.colorScheme.outline, unlockShape)
+                .clickable(onClick = onUngroup)
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "🔓 그룹 풀기",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }
@@ -5212,30 +5616,39 @@ private fun ControlsCard(state: UiState, viewModel: PhotoCleanerViewModel) {
             )
 
             Spacer(Modifier.height(2.dp))
-            Text(
-                "비슷한 사진 묶기 민감도",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Sensitivity.entries.forEach { sens ->
-                    FilterChip(
-                        selected = state.sensitivity == sens,
-                        onClick = { viewModel.setSensitivity(sens) },
-                        label = { Text(sens.label, fontSize = 13.sp, maxLines = 1) },
-                        modifier = Modifier.weight(1f)
-                    )
+            if (state.groupingMode == GroupingMode.PRECISE) {
+                Text(
+                    "비슷한 사진 묶기 민감도",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Sensitivity.entries.forEach { sens ->
+                        FilterChip(
+                            selected = state.sensitivity == sens,
+                            onClick = { viewModel.setSensitivity(sens) },
+                            label = { Text(sens.label, fontSize = 13.sp, maxLines = 1) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
+                Text(
+                    state.sensitivity.desc,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Text(
+                    "🎈 나들이 모드에서는 상단 '스마트 묶기 강도' 칩으로 느슨하게/보통/정밀을, '세션당 추천 컷 수' 칩으로 추천 개수를 바로 바꿔요. 민감도는 🎯 정밀 모드에서만 적용돼요.",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 16.sp
+                )
             }
-            Text(
-                state.sensitivity.desc,
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
 
             Spacer(Modifier.height(2.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {

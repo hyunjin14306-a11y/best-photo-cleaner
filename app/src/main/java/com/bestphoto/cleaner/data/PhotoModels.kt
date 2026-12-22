@@ -154,6 +154,79 @@ enum class GroupBasis(val key: String, val label: String, val icon: String, val 
     }
 }
 
+/**
+ * v1.6.0 스마트 추천·묶기 2계층 모드
+ * - [OUTING]: 🎈 나들이·장소 세션 — 같은 날짜·시간·장소(GPS 1.5km 이내, 2시간 이내)의 대량 사진을
+ *   한 세션으로 묶고 '밝고·선명하고·귀엽게 나온' 베스트 컷을 여러 장 추천한다 (새 기본값).
+ * - [PRECISE]: 🎯 정밀 중복·연사 — v1.4.1/v1.5.0 의 4중 게이트(Anchor·Complete-Linkage) 클러스터링.
+ */
+enum class GroupingMode(val key: String, val label: String, val shortLabel: String) {
+    OUTING("outing", "나들이·장소 세션", "🎈 나들이·장소 세션"),
+    PRECISE("precise", "정밀 중복·연사", "🎯 정밀 중복·연사");
+
+    companion object {
+        fun fromKey(key: String?): GroupingMode = entries.firstOrNull { it.key == key } ?: OUTING
+    }
+}
+
+/**
+ * 🎈 나들이·장소 세션 강도 (v1.6.0 상단 간편 조절 칩)
+ * - [RELAXED] "느슨하게 (하루/2시간)": 같은 장소(GPS 1.5km)에서 2시간 이내 간격이면 하루 종일 이어지는 세션.
+ * - [NORMAL]  "보통 (1시간)": 촬영 간격이 1시간 이상 벌어지면 다른 세션으로 분리.
+ * GPS가 없는 사진은 두 강도 모두 연속 간격 45분 이내 & 총 세션 길이 제한을 따른다.
+ */
+enum class OutingStrength(
+    val key: String,
+    val label: String,
+    val shortLabel: String,
+    /** GPS가 있는 사진끼리 같은 세션으로 이어 붙일 최대 촬영 간격 */
+    val maxGapMs: Long,
+    /** 세션 시작(GPS) 기준으로 같은 장소로 볼 최대 거리 */
+    val maxDistanceMeters: Double,
+    /** GPS가 없는 사진의 연속 촬영 간격 상한 */
+    val noGpsMaxGapMs: Long,
+    /** GPS가 없는 사진 세션의 최대 총 길이 */
+    val noGpsMaxTotalMs: Long,
+    /** 한 세션에 담을 수 있는 최대 사진 수 (대폭 완화) */
+    val maxSessionPhotos: Int,
+    val desc: String
+) {
+    RELAXED(
+        "relaxed", "🎈 느슨하게 (하루/2시간)", "🎈 느슨하게 (하루/2시간)",
+        maxGapMs = 2 * 3_600_000L,
+        maxDistanceMeters = 1_500.0,
+        noGpsMaxGapMs = 45 * 60_000L,
+        noGpsMaxTotalMs = 2 * 3_600_000L,
+        maxSessionPhotos = 300,
+        desc = "🎈 같은 날 · 같은 장소(1.5km 이내)에서 2시간 이내로 이어진 대량 사진을 한 세션으로 묶고, 밝고 선명하고 귀엽게 나온 베스트 컷을 여러 장 추천해요. GPS가 없으면 45분 간격·2시간 이내 사진끼리 묶어요."
+    ),
+    NORMAL(
+        "normal", "🎈 보통 (1시간)", "🎈 보통 (1시간)",
+        maxGapMs = 60 * 60_000L,
+        maxDistanceMeters = 1_500.0,
+        noGpsMaxGapMs = 30 * 60_000L,
+        noGpsMaxTotalMs = 60 * 60_000L,
+        maxSessionPhotos = 200,
+        desc = "🎈 같은 날 · 같은 장소(1.5km 이내)에서 1시간 이내로 이어진 사진을 한 세션으로 묶고 베스트 컷을 여러 장 추천해요. GPS가 없으면 30분 간격·1시간 이내 사진끼리 묶어요."
+    );
+
+    companion object {
+        fun fromKey(key: String?): OutingStrength = entries.firstOrNull { it.key == key } ?: RELAXED
+    }
+}
+
+/** 🎈 v1.6.0 세션당 추천 컷 수 선택 (자동 / 1장 / 3장 / 5장) */
+enum class PickCountPref(val key: String, val label: String, val fixed: Int) {
+    AUTO("auto", "자동", 0),
+    ONE("one", "1장", 1),
+    THREE("three", "3장", 3),
+    FIVE("five", "5장", 5);
+
+    companion object {
+        fun fromKey(key: String?): PickCountPref = entries.firstOrNull { it.key == key } ?: AUTO
+    }
+}
+
 /** MediaStore OS 휴지통에 들어 있는 사진 한 장 (v1.5.0 · Android 11/API 30+ 전용) */
 data class TrashedPhoto(
     val id: Long,

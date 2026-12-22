@@ -186,6 +186,24 @@ object PhotoScoring {
     fun warmScore(f: PhotoFeatures): Float = clamp01(0.55f * clamp01(f.warmth) + 0.45f * clamp01(f.colorfulness))
 
     /**
+     * 🎈 v1.6.0 나들이 세션 베스트 컷 점수 (0..100)
+     * 추억 점수([memorableScore])를 바탕으로 '밝게 나온 컷'을 살짝 더 챙긴다.
+     *  - 노출이 고르고 밝으면(≥0.70) 최대 +6점
+     *  - 어둡거나 날아간 컷(<0.50)은 최대 -10점
+     * 밝고 · 선명하고 · 귀엽게(얼굴·미소·눈맞춤·따뜻한 색감) 나온 사진이 위로 오게 한다.
+     */
+    fun outingPickScore(f: PhotoFeatures): Float {
+        val base = memorableScore(f)
+        val expo = clamp01(f.expo)
+        val adjust = when {
+            expo >= 0.70f -> 6f * ((expo - 0.70f) / 0.30f)
+            expo < 0.50f -> -10f * ((0.50f - expo) / 0.50f)
+            else -> 0f
+        }
+        return (base + adjust).coerceIn(0f, 100f)
+    }
+
+    /**
      * 직관적인 추억 배지 (숫자 점수 대신 이모지 + 짧은 말).
      * @param sharpest 이 그룹에서 선명도가 가장 높은 컷인지
      * @param isTop 이 그룹의 '💛 추억 추천 컷'인지
