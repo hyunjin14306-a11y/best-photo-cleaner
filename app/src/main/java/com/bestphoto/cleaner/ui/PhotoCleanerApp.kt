@@ -44,6 +44,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
@@ -132,7 +133,9 @@ import com.bestphoto.cleaner.analysis.YearAlbumPicker
 import com.bestphoto.cleaner.data.AlbumSummary
 import com.bestphoto.cleaner.data.DatePeriod
 import com.bestphoto.cleaner.data.DeleteReviewRules
+import com.bestphoto.cleaner.data.FastScrollMath
 import com.bestphoto.cleaner.data.GalleryPhoto
+import com.bestphoto.cleaner.data.GalleryVideo
 import com.bestphoto.cleaner.data.Growth
 import com.bestphoto.cleaner.data.GrowthProfile
 import com.bestphoto.cleaner.data.GroupBasis
@@ -185,6 +188,10 @@ fun PhotoCleanerApp(viewModel: PhotoCleanerViewModel = viewModel()) {
     ) { granted ->
         viewModel.onLocationPermissionResult(granted)
     }
+    // 🎬 v1.8.0 동영상 접근 권한 (Android 13+ READ_MEDIA_VIDEO / 이하 READ_EXTERNAL_STORAGE)
+    val videoPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> viewModel.onVideoPermissionResult(granted) }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -270,6 +277,10 @@ fun PhotoCleanerApp(viewModel: PhotoCleanerViewModel = viewModel()) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     runCatching { locationPermissionLauncher.launch(Manifest.permission.ACCESS_MEDIA_LOCATION) }
                 }
+            },
+            onRequestVideoPermission = {
+                runCatching { videoPermissionLauncher.launch(PhotoCleanerViewModel.requiredVideoPermission()) }
+                    .onFailure { viewModel.onVideoPermissionResult(false) }
             }
         )
     }
@@ -408,11 +419,21 @@ private fun PermissionBullet(emoji: String, title: String, body: String) {
 // ── 메인 화면 (4탭: ✨ 추천 / 📅 달력 / 🕒 타임라인 / ⭐ 즐겨찾기) ─────────────
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+/** 🧐 삭제 전 최종 검토 시트 한 칸 — 사진과 동영상을 공통으로 보여 준다 (v1.8.0) */
+private data class ReviewItem(
+    val id: Long,
+    val uri: Uri,
+    val displayName: String,
+    val sizeBytes: Long,
+    val isVideo: Boolean
+)
+
 @Composable
 private fun HomeScreen(
     state: UiState,
     viewModel: PhotoCleanerViewModel,
-    onRequestLocationPermission: () -> Unit
+    onRequestLocationPermission: () -> Unit,
+    onRequestVideoPermission: () -> Unit = {}
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(state.message) {
@@ -426,6 +447,7 @@ private fun HomeScreen(
     // 🧐 v1.5.0 — '삭제 전 최종 검토' 시트: 버튼을 누른 시점의 후보 목록을 그대로 가지고 열린다
     var reviewOrigin by remember { mutableStateOf<PhotoCleanerViewModel.DeleteOrigin?>(null) }
     var reviewPhotos by remember { mutableStateOf<List<GalleryPhoto>>(emptyList()) }
+    var reviewVideos by remember { mutableStateOf<List<GalleryVideo>>(emptyList()) }
     var showTrash by rememberSaveable { mutableStateOf(false) }
     var compareKey by rememberSaveable { mutableStateOf<Long?>(null) }
     var compareStartId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -476,6 +498,17 @@ private fun HomeScreen(
     val timelineSelectedBytes = remember(timelineSelectedPhotos) {
         timelineSelectedPhotos.sumOf { it.sizeBytes }
     }
+    // 📦 v1.8.0 빠진 사진 선택 · 🎬 동영상 선택 (아래 선택 바에 표시)
+    val missingSelectedPhotos = remember(state.allPhotos, state.missingSelectedIds, state.favoriteIds, state.excludedBuckets) {
+        state.allPhotos.filter {
+            it.id in state.missingSelectedIds && it.id !in state.favoriteIds && it.bucketName !in state.excludedBuckets
+        }
+    }
+    val missingSelectedBytes = remember(missingSelectedPhotos) { missingSelectedPhotos.sumOf { it.sizeBytes } }
+    val videoSelectedNow = remember(state.allVideos, state.videoSelectedIds, state.excludedBuckets) {
+        state.allVideos.filter { it.id in state.videoSelectedIds && it.bucketName !in state.excludedBuckets }
+    }
+    val videoSelectedBytes = remember(videoSelectedNow) { videoSelectedNow.sumOf { it.sizeBytes } }
     val favoritePhotos = remember(visiblePhotos, state.favoriteIds, state.yearFilter) {
         visiblePhotos
             .filter {
@@ -586,6 +619,12 @@ private fun HomeScreen(
     val openReview: (PhotoCleanerViewModel.DeleteOrigin, List<GalleryPhoto>) -> Unit = { origin, photos ->
         reviewOrigin = origin
         reviewPhotos = photos
+        reviewVideos = emptyList()
+    }
+    val openVideoReview: (List<GalleryVideo>) -> Unit = { videos ->
+        reviewOrigin = PhotoCleanerViewModel.DeleteOrigin.VIDEO
+        reviewPhotos = emptyList()
+        reviewVideos = videos
     }
     val openTrash: () -> Unit = {
         viewModel.loadTrash()
@@ -600,7 +639,11 @@ private fun HomeScreen(
                 photoOnly = photoOnly,
                 onTogglePhotoOnly = { photoOnly = !photoOnly },
                 onSelfCheck = viewModel::openSelfCheck,
-                onRefresh = { viewModel.loadGallery(); viewModel.loadTrash() },
+                onRefresh = {
+                    viewModel.loadGallery()
+                    viewModel.loadTrash()
+                    if (state.hasVideoPermission) viewModel.loadVideos()
+                },
                 trashCount = state.trashPhotos.size,
                 onOpenTrash = openTrash
             )
@@ -622,6 +665,32 @@ private fun HomeScreen(
                         DeleteBottomBar("🧐 정리할 ${deletePhotos.size}장 최종 검토 · ${formatBytes(deleteBytes)}") {
                             openReview(PhotoCleanerViewModel.DeleteOrigin.MEMORY, deletePhotos)
                         }
+                    }
+                }
+
+                HomeTab.MISSING -> {
+                    // 📦 v1.8.0 빠진 사진 — 고르면 ⭐ 즐겨찾기 · 🙆 보관 · 📌 정리 대상에 포함 · 🧐 최종 검토
+                    if (missingSelectedPhotos.isNotEmpty()) {
+                        MissingSelectionBar(
+                            count = missingSelectedPhotos.size,
+                            bytes = missingSelectedBytes,
+                            onFavorite = { viewModel.favoriteMissingMany(missingSelectedPhotos.map { it.id }) },
+                            onKeep = { viewModel.keepMissingMany(missingSelectedPhotos.map { it.id }) },
+                            onInclude = { viewModel.includeMissing(missingSelectedPhotos.map { it.id }) },
+                            onDelete = { openReview(PhotoCleanerViewModel.DeleteOrigin.MISSING, missingSelectedPhotos) }
+                        )
+                    }
+                }
+
+                HomeTab.VIDEOS -> {
+                    // 🎬 v1.8.0 동영상 — 선택한 동영상의 예상 확보 용량 합계와 함께 최종 검토로
+                    if (videoSelectedNow.isNotEmpty()) {
+                        VideoSelectionBar(
+                            count = videoSelectedNow.size,
+                            bytes = videoSelectedBytes,
+                            onClear = viewModel::clearVideoSelection,
+                            onReview = { openVideoReview(videoSelectedNow) }
+                        )
                     }
                 }
 
@@ -707,6 +776,25 @@ private fun HomeScreen(
                     onOpenAutoCull = { title, photos -> autoCullRequest = AutoCullRequest(title, photos) }
                 )
 
+                HomeTab.MISSING -> MissingTabScreen(
+                    state = state,
+                    viewModel = viewModel,
+                    selectedTab = state.tab,
+                    onSelectTab = viewModel::setTab,
+                    photoOnly = photoOnly,
+                    onOpenReview = { photos -> openReview(PhotoCleanerViewModel.DeleteOrigin.MISSING, photos) }
+                )
+
+                HomeTab.VIDEOS -> VideoTabScreen(
+                    state = state,
+                    viewModel = viewModel,
+                    selectedTab = state.tab,
+                    onSelectTab = viewModel::setTab,
+                    photoOnly = photoOnly,
+                    onRequestVideoPermission = onRequestVideoPermission,
+                    onOpenReview = openVideoReview
+                )
+
                 HomeTab.CALENDAR -> CalendarTabScreen(
                     state = state,
                     viewModel = viewModel,
@@ -788,25 +876,40 @@ private fun HomeScreen(
 
     // 🧐 v1.5.0 삭제 전 최종 검토 시트 — 바로 OS 휴지통 요청을 띄우지 않고 썸네일로 먼저 확인한다
     val originNow = reviewOrigin
-    if (originNow != null && reviewPhotos.isNotEmpty()) {
+    val reviewItems = remember(reviewPhotos, reviewVideos) {
+        reviewPhotos.map { ReviewItem(it.id, it.uri, it.displayName, it.sizeBytes, false) } +
+            reviewVideos.map { ReviewItem(it.id, it.uri, it.displayName, it.sizeBytes, true) }
+    }
+    if (originNow != null && reviewItems.isNotEmpty()) {
         DeleteReviewDialog(
             origin = originNow,
-            photos = reviewPhotos,
+            items = reviewItems,
             keptIds = state.keptIds,
-            favoriteIds = state.favoriteIds,
-            timelineSelectedIds = state.timelineSelectedIds,
+            favoriteIds = if (originNow == PhotoCleanerViewModel.DeleteOrigin.VIDEO) emptySet() else state.favoriteIds,
+            timelineSelectedIds = when (originNow) {
+                PhotoCleanerViewModel.DeleteOrigin.MISSING -> state.missingSelectedIds
+                PhotoCleanerViewModel.DeleteOrigin.VIDEO -> state.videoSelectedIds
+                else -> state.timelineSelectedIds
+            },
             onTogglePhoto = { id ->
                 when (originNow) {
                     PhotoCleanerViewModel.DeleteOrigin.MEMORY -> viewModel.toggleKeep(id)
                     PhotoCleanerViewModel.DeleteOrigin.TIMELINE -> viewModel.toggleTimelineSelection(id)
+                    PhotoCleanerViewModel.DeleteOrigin.MISSING -> viewModel.toggleMissingSelection(id)
+                    PhotoCleanerViewModel.DeleteOrigin.VIDEO -> viewModel.toggleVideoSelection(id)
                 }
             },
             onConfirm = { ids ->
                 viewModel.startDeleteIds(ids, originNow)
                 reviewOrigin = null
                 reviewPhotos = emptyList()
+                reviewVideos = emptyList()
             },
-            onDismiss = { reviewOrigin = null; reviewPhotos = emptyList() }
+            onDismiss = {
+                reviewOrigin = null
+                reviewPhotos = emptyList()
+                reviewVideos = emptyList()
+            }
         )
     }
 
@@ -942,40 +1045,49 @@ private fun HomeScreen(
 }
 
 @Composable
-private fun HomeTabSwitcher(selected: HomeTab, onSelect: (HomeTab) -> Unit, modifier: Modifier = Modifier) {
+internal fun HomeTabSwitcher(selected: HomeTab, onSelect: (HomeTab) -> Unit, modifier: Modifier = Modifier) {
+    // v1.8.0 — 탭이 6개(빠진 사진·동영상 추가)가 되어 큰 글꼴에서도 잘리지 않게 3개씩 두 줄로 배치한다
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
         modifier = modifier.fillMaxWidth()
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp)
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            HomeTab.entries.forEach { tab ->
-                val sel = tab == selected
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 42.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (sel) MaterialTheme.colorScheme.primary else Color.Transparent)
-                        .clickable { onSelect(tab) }
-                        .padding(horizontal = 2.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.Center
+            HomeTab.entries.chunked(3).forEach { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    Text(
-                        tab.label,
-                        color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontWeight = if (sel) FontWeight.ExtraBold else FontWeight.SemiBold,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 2.dp)
-                    )
+                    row.forEach { tab ->
+                        val sel = tab == selected
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 40.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (sel) MaterialTheme.colorScheme.primary else Color.Transparent)
+                                .clickable { onSelect(tab) }
+                                .padding(horizontal = 2.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                tab.label,
+                                color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = if (sel) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 2.dp)
+                            )
+                        }
+                    }
+                    repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }
@@ -1784,7 +1896,7 @@ private fun TimelineSelectionBar(
 @Composable
 private fun DeleteReviewDialog(
     origin: PhotoCleanerViewModel.DeleteOrigin,
-    photos: List<GalleryPhoto>,
+    items: List<ReviewItem>,
     keptIds: Set<Long>,
     favoriteIds: Set<Long>,
     timelineSelectedIds: Set<Long>,
@@ -1792,18 +1904,22 @@ private fun DeleteReviewDialog(
     onConfirm: (List<Long>) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val candidateIds = remember(photos) { photos.map { it.id } }
+    val isVideo = origin == PhotoCleanerViewModel.DeleteOrigin.VIDEO
+    val unit = if (isVideo) "개" else "장"
+    val candidateIds = remember(items) { items.map { it.id } }
     val excludedIds = remember(candidateIds, keptIds, timelineSelectedIds, origin) {
         when (origin) {
             PhotoCleanerViewModel.DeleteOrigin.MEMORY -> candidateIds.filter { it in keptIds }.toSet()
-            PhotoCleanerViewModel.DeleteOrigin.TIMELINE -> candidateIds.filter { it !in timelineSelectedIds }.toSet()
+            PhotoCleanerViewModel.DeleteOrigin.TIMELINE,
+            PhotoCleanerViewModel.DeleteOrigin.MISSING,
+            PhotoCleanerViewModel.DeleteOrigin.VIDEO -> candidateIds.filter { it !in timelineSelectedIds }.toSet()
         }
     }
     val remaining = remember(candidateIds, excludedIds, favoriteIds) {
         DeleteReviewRules.remaining(candidateIds, excludedIds, favoriteIds)
     }
-    val remainingBytes = remember(remaining, photos) {
-        val map = photos.associateBy { it.id }
+    val remainingBytes = remember(remaining, items) {
+        val map = items.associateBy { it.id }
         remaining.sumOf { map[it]?.sizeBytes ?: 0L }
     }
     val removedCount = candidateIds.size - remaining.size
@@ -1820,21 +1936,21 @@ private fun DeleteReviewDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    "🧐 삭제 전 최종 검토",
+                    if (isVideo) "🧐 동영상 삭제 전 최종 검토" else "🧐 삭제 전 최종 검토",
                     fontWeight = FontWeight.ExtraBold,
                     fontSize = 17.sp,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    "사진을 탭하면 삭제에서 빼고 '남김'으로 바꿔요. 다시 탭하면 되돌아와요.\n" +
-                        "남은 사진만 안드로이드 30일 휴지통으로 보내고, 다음 단계에서 시스템 확인창이 한 번 더 떠요.",
+                    (if (isVideo) "동영상을 탭하면" else "사진을 탭하면") + " 삭제에서 빼고 '남김'으로 바꿔요. 다시 탭하면 되돌아와요.\n" +
+                        "남은 것만 안드로이드 30일 휴지통으로 보내고, 다음 단계에서 시스템 확인창이 한 번 더 떠요.",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 17.sp
                 )
                 Text(
-                    "삭제 예정 ${remaining.size}장 · ${formatBytes(remainingBytes)}" +
-                        if (removedCount > 0) "  ·  제외(남김) ${removedCount}장" else "",
+                    "삭제 예정 ${remaining.size}$unit · ${formatBytes(remainingBytes)}" +
+                        if (removedCount > 0) "  ·  제외(남김) ${removedCount}$unit" else "",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.ExtraBold,
                     color = MaterialTheme.colorScheme.onSurface
@@ -1847,24 +1963,35 @@ private fun DeleteReviewDialog(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    gridItems(photos, key = { "rv-${it.id}" }) { photo ->
-                        val willDelete = photo.id in remaining
+                    gridItems(items, key = { "rv-${it.id}" }) { item ->
+                        val willDelete = item.id in remaining
                         val shape = RoundedCornerShape(10.dp)
                         Box(
                             modifier = Modifier
                                 .aspectRatio(1f)
                                 .clip(shape)
                                 .background(MaterialTheme.colorScheme.surfaceVariant)
-                                .clickable { onTogglePhoto(photo.id) }
+                                .clickable { onTogglePhoto(item.id) }
                         ) {
-                            AsyncImage(
-                                model = photo.uri,
-                                contentDescription = photo.displayName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .then(if (willDelete) Modifier else Modifier.graphicsLayer(alpha = 0.35f))
-                            )
+                            if (item.isVideo) {
+                                VideoThumb(
+                                    id = item.id,
+                                    uri = item.uri,
+                                    contentDescription = item.displayName,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .then(if (willDelete) Modifier else Modifier.graphicsLayer(alpha = 0.35f))
+                                )
+                            } else {
+                                AsyncImage(
+                                    model = item.uri,
+                                    contentDescription = item.displayName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .then(if (willDelete) Modifier else Modifier.graphicsLayer(alpha = 0.35f))
+                                )
+                            }
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
                                 color = if (willDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.surfaceVariant,
@@ -1898,7 +2025,7 @@ private fun DeleteReviewDialog(
                     )
                 ) {
                     Text(
-                        DeleteReviewRules.confirmLabel(remaining.size),
+                        DeleteReviewRules.confirmLabel(remaining.size).let { if (isVideo) it.replace("장", "개") else it },
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp,
                         maxLines = 1,
@@ -1957,7 +2084,7 @@ private fun TrashDialog(
                     TextButton(onClick = onRefresh) { Text("↻ 새로고침", fontSize = 12.sp) }
                 }
                 Text(
-                    "안드로이드 30일 휴지통에 있는 사진을 골라 원래 갤러리로 되돌려요. 복원은 기기 안에서 바로 이뤄지고 외부로 나가지 않아요.",
+                    "안드로이드 30일 휴지통에 있는 사진·동영상을 골라 원래 갤러리로 되돌려요. 복원은 기기 안에서 바로 이뤄지고 외부로 나가지 않아요.",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 17.sp
@@ -1984,7 +2111,7 @@ private fun TrashDialog(
                     }
                     else -> {
                         Text(
-                            "휴지통 ${trash.size}장 · 선택 ${selection.size}장",
+                            "휴지통 ${trash.size}건 · 선택 ${selection.size}건",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -2010,13 +2137,22 @@ private fun TrashDialog(
                                         .clickable { selected = if (sel) selection - p.id else selection + p.id },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text("🖼", fontSize = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    AsyncImage(
-                                        model = p.uri,
-                                        contentDescription = p.displayName,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
+                                    if (p.isVideo) {
+                                        VideoThumb(
+                                            id = p.id,
+                                            uri = p.uri,
+                                            contentDescription = p.displayName,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    } else {
+                                        Text("🖼", fontSize = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        AsyncImage(
+                                            model = p.uri,
+                                            contentDescription = p.displayName,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
                                     if (sel) {
                                         Surface(
                                             shape = CircleShape,
@@ -2104,7 +2240,7 @@ private fun TrashDialog(
                             shape = RoundedCornerShape(14.dp)
                         ) {
                             Text(
-                                if (selection.isNotEmpty()) "♻️ 선택한 ${selection.size}장 복원" else "♻️ 복원할 사진을 선택하세요",
+                                if (selection.isNotEmpty()) "♻️ 선택한 ${selection.size}개 복원" else "♻️ 복원할 항목을 선택하세요",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 14.sp,
                                 maxLines = 1,
@@ -2115,7 +2251,7 @@ private fun TrashDialog(
                 }
                 // OS 정책: 다른 앱(삼성 갤러리 등)에서 삭제한 사진은 이 목록에 보이지 않을 수 있다
                 Text(
-                    "여기서 보이지 않는 사진은 삼성 갤러리 → ≡ → 휴지통에서 복구할 수 있습니다.",
+                    "여기서 보이지 않는 사진·동영상은 삼성 갤러리 → ≡ → 휴지통에서 복구할 수 있습니다.",
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 15.sp
@@ -2317,8 +2453,12 @@ private fun MemoryTabContent(
         StorageCleanup.largePhotos(state.filteredPhotos, favoriteIds = state.favoriteIds, excludedBuckets = state.excludedBuckets)
     }
     val allScored = remember(state.groups) { state.groups.flatMap { it.photos }.distinctBy { it.photo.id } }
+    val listState = rememberLazyListState()
+    val sectionTitles = remember(sections) { sections.associate { it.key to it.title } }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -2578,7 +2718,7 @@ private fun MemoryTabContent(
             }
 
             sections.forEach { section ->
-                item(key = "sec-${section.key}") {
+                item(key = "sec|${section.key}") {
                     MemorySectionHeader(section)
                 }
                 section.multi.forEachIndexed { gi, group ->
@@ -2586,7 +2726,7 @@ private fun MemoryTabContent(
                         // 🎈 v1.6.0 나들이 세션 카드: 추천 컷(최대 10장)은 카드 안에, 수십~수백 장 정리 후보는
                         // LazyColumn 아이템으로 나누어 스크롤해도 무겁지 않게 보여 준다.
                         val groupKey = group.photos.first().photo.id
-                        item(key = "sg-${section.key}-$gi") {
+                        item(key = "sg|${section.key}|$gi") {
                             OutingSessionHeaderCard(
                                 group = group,
                                 state = state,
@@ -2600,7 +2740,7 @@ private fun MemoryTabContent(
                         }
                         val candidates = group.photos.drop(group.recommendedCount.coerceIn(1, group.photos.size))
                         if (candidates.isNotEmpty()) {
-                            item(key = "sh-${section.key}-$gi") {
+                            item(key = "sh|${section.key}|$gi") {
                                 Text(
                                     "🧹 정리 후보 ${candidates.size}장 — 탭해서 '남김'으로 바꾸거나, 눌러서 크게 비교해 보세요",
                                     fontSize = 12.sp,
@@ -2611,7 +2751,7 @@ private fun MemoryTabContent(
                             }
                             itemsIndexed(
                                 items = candidates.chunked(columns),
-                                key = { ri, row -> "sc-${section.key}-$gi-$ri-${row.first().photo.id}" }
+                                key = { ri, row -> "sc|${section.key}|$gi|$ri|${row.first().photo.id}" }
                             ) { _, row ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -2634,7 +2774,7 @@ private fun MemoryTabContent(
                                 }
                             }
                         }
-                        item(key = "sf-${section.key}-$gi") {
+                        item(key = "sf|${section.key}|$gi") {
                             OutingSessionFooter(
                                 onCompareSideBySide = { onOpenCompareSideBySide(groupKey) },
                                 onUngroup = { viewModel.ungroupPhotos(group.photoIds) },
@@ -2647,7 +2787,7 @@ private fun MemoryTabContent(
                             )
                         }
                     } else {
-                        item(key = "g-${group.photos.first().photo.id}") {
+                        item(key = "g|${section.key}|${group.photos.first().photo.id}") {
                             GroupCard(
                                 group = group,
                                 state = state,
@@ -2664,7 +2804,7 @@ private fun MemoryTabContent(
                     }
                 }
                 if (section.singles.isNotEmpty()) {
-                    item(key = "singles-h-${section.key}") {
+                    item(key = "singles-h|${section.key}") {
                         Text(
                             "낱장 컷 ${section.singles.size}장 — 비슷한 사진이 없어 정리 대상에서 빠져요",
                             fontSize = 12.sp,
@@ -2675,7 +2815,7 @@ private fun MemoryTabContent(
                     }
                     items(
                         items = section.singles.chunked(columns),
-                        key = { row -> "sr-${section.key}-${row.first().photo.id}" }
+                        key = { row -> "sr|${section.key}|${row.first().photo.id}" }
                     ) { row ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2779,6 +2919,16 @@ private fun MemoryTabContent(
                 }
             }
         }
+    }
+    // ⚡ v1.8.0 패스트 스크롤바 — 오른쪽 가장자리를 끌면 날짜·세션 제목 말풍선과 함께 바로 점프
+    ListFastScroller(
+        state = listState,
+        labelForIndex = { idx ->
+            val key = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == idx }?.key as? String
+            key?.split("|")?.getOrNull(1)?.let { sectionTitles[it] }
+        },
+        modifier = Modifier.align(Alignment.CenterEnd)
+    )
     }
 }
 
@@ -4351,6 +4501,8 @@ private fun TimelineScreen(
             .pointerInput(built, photos) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    // ⚡ v1.8.0 패스트 스크롤바 영역(오른쪽 40dp)에서 시작한 손가락은 선택 드래그로 보지 않는다
+                    if (down.position.x >= size.width - 40.dp.toPx()) return@awaitEachGesture
                     // 길게 누르기(약 0.5초) 판정 — 그 전에 움직이거나 손을 떼면 일반 탭/스크롤로 넘긴다
                     val held = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
                         var still = true
@@ -4613,6 +4765,18 @@ private fun TimelineScreen(
                 }
             }
         }
+        // ⚡ v1.8.0 패스트 스크롤바 — 그리드 오른쪽 가장자리를 끌면 월 말풍선과 함께 바로 점프
+        GridFastScroller(
+            state = gridState,
+            labelForIndex = label@{ idx ->
+                val entryIdx = idx - headerOffset
+                if (entryIdx < 0) return@label null
+                val mk = built.monthAt.getOrNull(entryIdx) ?: return@label null
+                val jump = built.months.firstOrNull { it.monthKey == mk }
+                FastScrollMath.friendlyMonth(jump?.label ?: mk.takeIf { it != Timeline.UNKNOWN_KEY })
+            },
+            modifier = Modifier.align(Alignment.CenterEnd)
+        )
     }
 }
 
@@ -4999,6 +5163,7 @@ private fun CalendarTabScreen(
         "${calYear}년 ${calMonth}월 · ${shown.size}장"
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(columns),
         state = gridState,
@@ -5156,6 +5321,12 @@ private fun CalendarTabScreen(
             }
         }
     }
+    GridFastScroller(
+        state = gridState,
+        labelForIndex = { heading },
+        modifier = Modifier.align(Alignment.CenterEnd)
+    )
+    }
 }
 
 // ── ⭐ 즐겨찾기 탭 ─────────────────────────────────────────────────────
@@ -5190,6 +5361,7 @@ private fun FavoritesScreen(
         if (wasPhotoOnly && !photoOnly) scope.launch { gridState.animateScrollToItem(0) }
         wasPhotoOnly = photoOnly
     }
+    Box(modifier = Modifier.fillMaxSize()) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(columns),
         state = gridState,
@@ -5304,6 +5476,17 @@ private fun FavoritesScreen(
                 }
             }
         }
+    }
+    val favById = remember(favorites) { favorites.associateBy { it.id } }
+    GridFastScroller(
+        state = gridState,
+        labelForIndex = { idx ->
+            val key = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == idx }?.key as? String
+            val id = key?.removePrefix("fr-")?.toLongOrNull()
+            id?.let { favById[it] }?.let { Timeline.dateTitleOf(it.dateTakenMs) }
+        },
+        modifier = Modifier.align(Alignment.CenterEnd)
+    )
     }
 }
 

@@ -13,6 +13,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.bestphoto.cleaner.analysis.ClusteredPhoto
 import com.bestphoto.cleaner.analysis.MemoryRecommendation
+import com.bestphoto.cleaner.analysis.MissingPhotos
 import com.bestphoto.cleaner.analysis.OutingPicker
 import com.bestphoto.cleaner.analysis.OutingSessions
 import com.bestphoto.cleaner.analysis.PhotoAnalyzer
@@ -22,11 +23,15 @@ import com.bestphoto.cleaner.analysis.PhotoScoring
 import com.bestphoto.cleaner.analysis.PhotoSessions
 import com.bestphoto.cleaner.analysis.SelfCheck
 import com.bestphoto.cleaner.analysis.TasteLearner
+import com.bestphoto.cleaner.analysis.VideoCleanup
+import com.bestphoto.cleaner.analysis.VideoMinSize
+import com.bestphoto.cleaner.analysis.VideoSort
 import com.bestphoto.cleaner.analysis.TasteProfile
 import com.bestphoto.cleaner.data.CachedFeature
 import com.bestphoto.cleaner.data.FeatureCacheStore
 import com.bestphoto.cleaner.data.GalleryPhoto
 import com.bestphoto.cleaner.data.GalleryRepository
+import com.bestphoto.cleaner.data.GalleryVideo
 import com.bestphoto.cleaner.data.Growth
 import com.bestphoto.cleaner.data.GrowthProfile
 import com.bestphoto.cleaner.data.GrowthProfileStore
@@ -107,6 +112,10 @@ enum class Phase { NEEDS_SCAN, ANALYZING, RESULT }
 /** 메인 화면 상단 4개 탭 (v1.3.0 — 독립 📅 달력 탭 신설) */
 enum class HomeTab(val label: String) {
     MEMORY("✨ 추천"),
+    /** 📦 v1.8.0 추천·정리 대상에서 빠진 사진을 따로 모아 보는 탭 */
+    MISSING("📦 빠진 사진"),
+    /** 🎬 v1.8.0 기기 내 동영상 정리 탭 */
+    VIDEOS("🎬 동영상"),
     CALENDAR("📅 달력"),
     TIMELINE("🕒 타임라인"),
     FAVORITES("⭐ 즐겨찾기");
@@ -189,6 +198,17 @@ data class UiState(
     val photoGenre: PhotoGenre = PhotoGenre.AUTO,
     /** 🧠 v1.7.0 내 취향 학습 프로필 — 남김/정리 선택으로 누적된 5축 특성·보정 가중치 */
     val tasteProfile: TasteProfile = TasteProfile(),
+    /** 📦 v1.8.0 빠진 사진 탭에서 선택한 사진 id (삭제 검토·보관·포함 대상) */
+    val missingSelectedIds: Set<Long> = emptySet(),
+    /** 📦 v1.8.0 빠진 사진 → '정리 대상에 포함' 수동 정리 큐 사진 id (SessionStore v5 저장) */
+    val missingIncludedIds: Set<Long> = emptySet(),
+    /** 🎬 v1.8.0 기기 내 동영상 목록 · 권한 · 정렬 상태 */
+    val allVideos: List<GalleryVideo> = emptyList(),
+    val hasVideoPermission: Boolean = false,
+    val videosLoaded: Boolean = false,
+    val videoSort: VideoSort = VideoSort.SIZE_DESC,
+    val videoMinSize: VideoMinSize = VideoMinSize.ALL,
+    val videoSelectedIds: Set<Long> = emptySet(),
     /** 사진 보기 크기 (1열 피드 / 2열 큰 카드 / 3열 모아보기) */
     val viewSize: ViewSize = ViewSize.TWO,
     /** 지금 필터된 사진 중 기기 내부 캐시(feature cache)에 특징이 있는 장수 */
@@ -254,10 +274,11 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     private val saveExecutor = Executors.newSingleThreadExecutor()
 
     private enum class DeleteChannel { NONE, SYSTEM, LEGACY, RESTORE }
-    enum class DeleteOrigin { MEMORY, TIMELINE }
+    enum class DeleteOrigin { MEMORY, TIMELINE, MISSING, VIDEO }
     private var deleteChannel = DeleteChannel.NONE
-    private var deleteOrigin = DeleteOrigin.MEMORY
     private var deleteUsesTrash = false
+    /** 🎬 v1.8.0 이번 삭제 요청이 동영상인지 (allVideos 에서 찾고 allVideos 에서 지운다) */
+    private var deleteIsVideo = false
     private var pendingSystemIds: List<Long> = emptyList()
     private val legacyQueue = ArrayDeque<Long>()
     private val legacyDeleted = ArrayList<Long>()
@@ -266,12 +287,14 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     /** 📍 GPS 읽기를 이미 시도한 사진 id (실패한 사진을 매번 다시 읽지 않기 위함) */
     private val gpsTried = HashSet<Long>()
     private var gpsEnrichJob: Job? = null
+    private var loadVideosJob: Job? = null
 
     init {
         val profile = runCatching { growthStore.load() }.getOrDefault(GrowthProfile())
         val notes = runCatching { notesStore.load() }.getOrDefault(emptyMap())
         val saved = runCatching { sessionStore.load() }.getOrNull()
         val locGranted = hasLocationPermission(application)
+        val videoGranted = hasVideoPermission(application)
         if (saved != null) {
             keptCustomized = saved.keptCustomized
             pendingRestoreKept = if (saved.keptCustomized) saved.keptIds.toSet() else null
@@ -299,14 +322,18 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 pickPref = PickCountPref.fromKey(saved.pickPref),
                 photoGenre = PhotoGenre.fromKey(saved.photoGenre),
                 tasteProfile = saved.tasteProfile,
+                missingIncludedIds = saved.manualQueueIds.toSet(),
+                videoSort = VideoSort.fromKey(saved.videoSort),
+                videoMinSize = VideoMinSize.fromKey(saved.videoMinSize),
                 viewSize = ViewSize.fromKey(saved.viewSize),
                 timelineUnit = TimelineUnit.fromKey(saved.timelineUnit),
                 growth = profile,
                 notes = notes,
-                hasLocationPermission = locGranted
+                hasLocationPermission = locGranted,
+                hasVideoPermission = videoGranted
             )
         } else {
-            _state.value = UiState(growth = profile, notes = notes, hasLocationPermission = locGranted)
+            _state.value = UiState(growth = profile, notes = notes, hasLocationPermission = locGranted, hasVideoPermission = videoGranted)
         }
         sessionReady = true
     }
@@ -404,7 +431,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             outingStrength = st.outingStrength.key,
             pickPref = st.pickPref.key,
             photoGenre = st.photoGenre.key,
-            tasteProfile = st.tasteProfile
+            tasteProfile = st.tasteProfile,
+            manualQueueIds = st.missingIncludedIds.toList(),
+            videoSort = st.videoSort.key,
+            videoMinSize = st.videoMinSize.key
         )
     }
 
@@ -420,10 +450,18 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     fun syncPermission() {
         val granted = hasMediaPermission(getApplication())
         val locGranted = hasLocationPermission(getApplication())
+        val videoGranted = hasVideoPermission(getApplication())
         val st = _state.value
         if (locGranted != st.hasLocationPermission) {
             _state.update { it.copy(hasLocationPermission = locGranted) }
             if (locGranted) enrichGpsIfPermitted()
+        }
+        // 🎬 v1.8.0 동영상 권한 — 허용돼 있으면 앱을 열 때마다 목록을 백그라운드로 갱신한다
+        if (videoGranted != st.hasVideoPermission) {
+            _state.update { it.copy(hasVideoPermission = videoGranted) }
+        }
+        if (granted && videoGranted && _state.value.allVideos.isEmpty() && !_state.value.videosLoaded) {
+            loadVideos()
         }
         if (granted) {
             if (!st.hasPermission) {
@@ -499,6 +537,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     favoriteIds = favorites,
                     ungroupedIds = st.ungroupedIds.filterTo(HashSet()) { it in validIds },
                     timelineSelectedIds = st.timelineSelectedIds.filterTo(HashSet()) { it in validIds && it !in favorites },
+                    missingSelectedIds = st.missingSelectedIds.filterTo(HashSet()) { it in validIds && it !in favorites },
+                    missingIncludedIds = st.missingIncludedIds.filterTo(HashSet()) { it in validIds },
                     swipeUndo = emptyList()
                 )
             }
@@ -776,6 +816,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 restoredCount = 0,
                 cachedCount = cached,
                 timelineSelectedIds = emptySet(),
+                missingSelectedIds = emptySet(),
                 swipeUndo = emptyList()
             )
         }
@@ -1360,6 +1401,181 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         _state.update { it.copy(swipeUndo = emptyList()) }
     }
 
+    // ── 📦 v1.8.0 빠진 사진: 선택 · 보관 · 정리 대상에 포함(수동 정리 큐) ─────────
+
+    fun toggleMissingSelection(photoId: Long) {
+        val st = _state.value
+        if (photoId in st.favoriteIds && photoId !in st.missingSelectedIds) {
+            setMessage("⭐ 즐겨찾기 사진은 보호 중이라 정리 대상으로 고를 수 없어요.")
+            return
+        }
+        _state.update { cur ->
+            val sel = if (photoId in cur.missingSelectedIds) cur.missingSelectedIds - photoId
+            else cur.missingSelectedIds + photoId
+            cur.copy(missingSelectedIds = sel)
+        }
+    }
+
+    /** 빠진 사진 일괄 선택 (즐겨찾기 보호) */
+    fun selectMissingMany(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        val fav = _state.value.favoriteIds
+        val add = ids.filterTo(HashSet()) { it !in fav }
+        if (add.isEmpty()) return
+        _state.update { cur -> cur.copy(missingSelectedIds = cur.missingSelectedIds + add) }
+    }
+
+    fun clearMissingSelection() {
+        if (_state.value.missingSelectedIds.isEmpty()) return
+        _state.update { it.copy(missingSelectedIds = emptySet()) }
+    }
+
+    /** 빠진 사진 일괄 ⭐ 즐겨찾기 (삭제 대상에서 자동 보호) */
+    fun favoriteMissingMany(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        var added = 0
+        _state.update { cur ->
+            val toAdd = ids.filterTo(HashSet()) { it !in cur.favoriteIds }
+            added = toAdd.size
+            cur.copy(
+                favoriteIds = cur.favoriteIds + toAdd,
+                keptIds = cur.keptIds + toAdd,
+                missingSelectedIds = cur.missingSelectedIds - toAdd
+            )
+        }
+        if (added > 0) {
+            keptCustomized = true
+            recordTaste(ids.filter { it in _state.value.favoriteIds }, kept = true)
+            persistSession()
+            setMessage("⭐ ${added}장을 즐겨찾기에 추가했어요. 정리 대상에서 보호돼요.")
+        }
+    }
+
+    /** 빠진 사진 일괄 보관(남김) */
+    fun keepMissingMany(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        val set = ids.toSet()
+        _state.update { cur ->
+            cur.copy(
+                missingSelectedIds = cur.missingSelectedIds - set,
+                keptIds = cur.keptIds + set,
+                missingIncludedIds = cur.missingIncludedIds - set
+            )
+        }
+        keptCustomized = true
+        persistSession()
+        recordTaste(set, kept = true)
+        setMessage("🙆 ${set.size}장을 보관(남김)으로 표시했어요.")
+    }
+
+    /** 📌 빠진 사진을 '정리 대상에 포함' — 수동 정리 큐에 담아 모아 두고 나중에 한 번에 검토·정리한다 */
+    fun includeMissing(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        val st = _state.value
+        val byId = st.allPhotos.associateBy { it.id }
+        // 🚫 제외 폴더 사진은 폴더 제외를 풀기 전에는 정리 대상에 넣지 않는다 (영구 제외 보호 유지)
+        val allowed = ids.filter { byId[it]?.bucketName !in st.excludedBuckets }
+        if (allowed.isEmpty()) {
+            setMessage("🚫 제외 폴더 사진은 먼저 '제외 풀기'를 누른 뒤 정리 대상에 포함할 수 있어요.")
+            return
+        }
+        val next = MissingPhotos.include(st.missingIncludedIds, allowed, st.favoriteIds)
+        val added = next.size - st.missingIncludedIds.size
+        if (added <= 0) {
+            setMessage("⭐ 즐겨찾기 사진은 보호 중이라 정리 대상에 포함되지 않아요.")
+            return
+        }
+        _state.update { cur -> cur.copy(missingIncludedIds = next, missingSelectedIds = cur.missingSelectedIds - ids.toSet()) }
+        persistSession()
+        setMessage("📌 ${added}장을 정리 대상에 포함했어요. 빠진 사진 탭의 '포함된 사진 검토'에서 한 번에 정리해요.")
+    }
+
+    /** 수동 정리 큐에서 빼기 */
+    fun excludeMissingIncluded(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        _state.update { cur -> cur.copy(missingIncludedIds = MissingPhotos.exclude(cur.missingIncludedIds, ids)) }
+        persistSession()
+    }
+
+    // ── 🎬 v1.8.0 동영상: 권한 · 목록 · 정렬 · 선택 · 삭제 ───────────────────────
+
+    /** 동영상 접근 권한 결과 — 허용하면 바로 목록을 읽어 온다 */
+    fun onVideoPermissionResult(granted: Boolean) {
+        val ok = granted && hasVideoPermission(getApplication())
+        _state.update { it.copy(hasVideoPermission = ok) }
+        if (ok) {
+            setMessage("🎬 동영상 접근 권한을 허용했어요. 기기 안에서 동영상 목록을 읽어요.")
+            loadVideos()
+        } else {
+            setMessage("🎬 동영상 권한을 허용하지 않아 동영상 정리는 사진 정리와 따로 동작해요. 필요할 때 다시 허용해 주세요.")
+        }
+    }
+
+    /** 기기 내 동영상 목록을 읽는다 (인터넷 없이 MediaStore 메타데이터만) */
+    fun loadVideos() {
+        if (loadVideosJob?.isActive == true) return
+        val app = getApplication<Application>()
+        if (!hasVideoPermission(app)) {
+            _state.update { it.copy(hasVideoPermission = false, videosLoaded = true) }
+            return
+        }
+        loadVideosJob = viewModelScope.launch {
+            val videos = withContext(Dispatchers.IO) { runCatching { repository.loadAllVideos() }.getOrDefault(emptyList()) }
+            val valid = videos.mapTo(HashSet()) { it.id }
+            _state.update { cur ->
+                cur.copy(
+                    hasVideoPermission = true,
+                    allVideos = videos,
+                    videosLoaded = true,
+                    videoSelectedIds = cur.videoSelectedIds.filterTo(HashSet()) { it in valid }
+                )
+            }
+        }
+    }
+
+    fun setVideoSort(sort: VideoSort) {
+        if (_state.value.videoSort == sort) return
+        _state.update { it.copy(videoSort = sort) }
+        persistSession()
+    }
+
+    fun setVideoMinSize(min: VideoMinSize) {
+        if (_state.value.videoMinSize == min) return
+        _state.update { it.copy(videoMinSize = min) }
+        persistSession()
+    }
+
+    fun toggleVideoSelection(videoId: Long) {
+        _state.update { cur ->
+            val sel = if (videoId in cur.videoSelectedIds) cur.videoSelectedIds - videoId else cur.videoSelectedIds + videoId
+            cur.copy(videoSelectedIds = sel)
+        }
+    }
+
+    fun selectVideoMany(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        _state.update { cur -> cur.copy(videoSelectedIds = cur.videoSelectedIds + ids) }
+    }
+
+    fun clearVideoSelection() {
+        if (_state.value.videoSelectedIds.isEmpty()) return
+        _state.update { it.copy(videoSelectedIds = emptySet()) }
+    }
+
+    /** 🎬 선택한 동영상을 OS 30일 휴지통으로 보낸다 (최종 검토 시트 확인 뒤 호출) */
+    fun startDeleteVideoIds(ids: Collection<Long>) {
+        val st = _state.value
+        val byId = st.allVideos.associateBy { it.id }
+        val targets = ids.distinct().mapNotNull { byId[it] }
+            .filter { it.bucketName !in st.excludedBuckets }
+        if (targets.isEmpty()) {
+            setMessage("지울 동영상이 없습니다.")
+            return
+        }
+        deleteIsVideo = true
+        startDeleteUris(targets.map { it.uri }, targets.map { it.id })
+    }
+
     // ── 실제 삭제 (Android 11+ 공식 MediaStore 삭제 API + 이하 버전 호환) ───────
 
     /**
@@ -1368,10 +1584,15 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
      * 무슨 일이 있어도 대상을 빠진다.
      */
     fun startDeleteIds(ids: Collection<Long>, origin: DeleteOrigin) {
+        if (origin == DeleteOrigin.VIDEO) {
+            startDeleteVideoIds(ids)
+            return
+        }
         val st = _state.value
         val byId = st.allPhotos.associateBy { it.id }
+        // 🧐 v1.5.0 최종 검토 시트에서 고른 id — ⭐ 즐겨찾기와 아직 '남김'인 사진은 무슨 일이 있어도 빠진다
         val remaining = ids.toList().filter {
-            it !in st.favoriteIds && (origin == DeleteOrigin.TIMELINE || it !in st.keptIds)
+            it !in st.favoriteIds && (origin != DeleteOrigin.MEMORY || it !in st.keptIds)
         }
         val targets = remaining.mapNotNull { byId[it] }
             .filter { it.bucketName !in st.excludedBuckets }
@@ -1380,17 +1601,16 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             setMessage("지울 사진이 없습니다.")
             return
         }
-        startDeleteTargets(targets, origin)
+        deleteIsVideo = false
+        startDeleteUris(targets.map { it.uri }, targets.map { it.id })
     }
 
-    private fun startDeleteTargets(targets: List<GalleryPhoto>, origin: DeleteOrigin) {
+    private fun startDeleteUris(uris: List<android.net.Uri>, ids: List<Long>) {
         val resolver = getApplication<Application>().contentResolver
-        deleteOrigin = origin
         try {
             if (SafeDeletePolicy.usesTrash(Build.VERSION.SDK_INT)) {
                 // v1.4.0 2단계 안전 삭제: OS 30일 휴지통으로 안전하게 이동하는 createTrashRequest 가 기본
                 // (일부 기기에서 휴지통 요청을 지원하지 않으면 기존 삭제 확인 요청으로 폴백)
-                val uris = targets.map { it.uri }
                 val pending = try {
                     deleteUsesTrash = true
                     MediaStore.createTrashRequest(resolver, uris, true)
@@ -1398,15 +1618,15 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     deleteUsesTrash = false
                     MediaStore.createDeleteRequest(resolver, uris)
                 }
-                pendingSystemIds = targets.map { it.id }
+                pendingSystemIds = ids
                 deleteChannel = DeleteChannel.SYSTEM
                 _state.update {
-                    it.copy(pendingPlan = DeletePlan.LaunchSystem(pending.intentSender, targets.size, trashed = deleteUsesTrash))
+                    it.copy(pendingPlan = DeletePlan.LaunchSystem(pending.intentSender, ids.size, trashed = deleteUsesTrash))
                 }
             } else {
                 deleteUsesTrash = false
                 legacyQueue.clear()
-                legacyQueue.addAll(targets.map { it.id })
+                legacyQueue.addAll(ids)
                 legacyDeleted.clear()
                 continueLegacy()
             }
@@ -1431,13 +1651,14 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
         while (legacyQueue.isNotEmpty()) {
             val id = legacyQueue.first()
-            val photo = _state.value.allPhotos.firstOrNull { it.id == id }
-            if (photo == null) {
+            val uri = if (deleteIsVideo) _state.value.allVideos.firstOrNull { it.id == id }?.uri
+            else _state.value.allPhotos.firstOrNull { it.id == id }?.uri
+            if (uri == null) {
                 legacyQueue.removeFirst()
                 continue
             }
             try {
-                val rows = ctx.contentResolver.delete(photo.uri, null, null)
+                val rows = ctx.contentResolver.delete(uri, null, null)
                 if (rows > 0) legacyDeleted.add(id)
                 legacyQueue.removeFirst()
             } catch (e: RecoverableSecurityException) {
@@ -1477,7 +1698,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 val trashed = deleteUsesTrash
                 pendingSystemIds = emptyList()
                 deleteChannel = DeleteChannel.NONE
-                if (approved) finishDelete(ids, trashed) else setMessage("삭제를 취소했어요.")
+                if (approved) finishDelete(ids, trashed) else {
+                    deleteIsVideo = false
+                    setMessage("삭제를 취소했어요.")
+                }
             }
 
             DeleteChannel.LEGACY -> {
@@ -1489,7 +1713,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     deleteChannel = DeleteChannel.NONE
                     val done = legacyDeleted.toList()
                     legacyDeleted.clear()
-                    if (done.isNotEmpty()) finishDelete(done, trashed = false) else setMessage("삭제를 취소했어요.")
+                    if (done.isNotEmpty()) finishDelete(done, trashed = false) else {
+                        deleteIsVideo = false
+                        setMessage("삭제를 취소했어요.")
+                    }
                 }
             }
 
@@ -1509,6 +1736,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         deleteChannel = DeleteChannel.NONE
         pendingSystemIds = emptyList()
         restoreIds = emptyList()
+        deleteIsVideo = false
         legacyQueue.clear()
         legacyDeleted.clear()
         if (wasRestore) {
@@ -1529,9 +1757,12 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         if (_state.value.trashLoading) return
         _state.update { it.copy(trashLoading = true) }
         viewModelScope.launch {
+            val videosAllowed = _state.value.hasVideoPermission && hasVideoPermission(getApplication())
             val list = withContext(Dispatchers.IO) {
-                runCatching { repository.loadTrashedImages() }.getOrDefault(emptyList())
-            }
+                val images = runCatching { repository.loadTrashedImages() }.getOrDefault(emptyList())
+                if (!videosAllowed) images
+                else images + runCatching { repository.loadTrashedVideos() }.getOrDefault(emptyList())
+            }.sortedWith(compareByDescending<TrashedPhoto> { it.dateTakenMs }.thenByDescending { it.id })
             _state.update { it.copy(trashPhotos = list, trashLoading = false, trashLoaded = true) }
         }
     }
@@ -1581,14 +1812,19 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
         val idSet = ids.toSet()
         _state.update { st -> st.copy(trashPhotos = st.trashPhotos.filterNot { it.id in idSet }) }
-        setMessage("♻️ 사진 ${ids.size}장을 원래 갤러리로 복원했어요. 갤러리를 새로고침할게요.")
-        // 복원 완료 후 갤러리·휴지통을 자동으로 새로고침한다
+        setMessage("♻️ 사진·동영상 ${ids.size}개를 원래 갤러리로 복원했어요. 갤러리를 새로고침할게요.")
+        // 복원 완료 후 갤러리·동영상·휴지통을 자동으로 새로고침한다
         loadAttempted = false
         loadGallery()
+        if (_state.value.hasVideoPermission) loadVideos()
         loadTrash()
     }
 
     private fun finishDelete(ids: List<Long>, trashed: Boolean) {
+        if (deleteIsVideo) {
+            finishDeleteVideos(ids, trashed)
+            return
+        }
         if (ids.isEmpty()) {
             setMessage("삭제된 사진이 없어요.")
             return
@@ -1609,6 +1845,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 allPhotos = remaining,
                 filteredPhotos = filtered,
                 timelineSelectedIds = st.timelineSelectedIds - idSet,
+                missingSelectedIds = st.missingSelectedIds - idSet,
+                missingIncludedIds = st.missingIncludedIds - idSet,
                 favoriteIds = st.favoriteIds - idSet,
                 ungroupedIds = st.ungroupedIds - idSet,
                 keptIds = st.keptIds - idSet,
@@ -1626,6 +1864,26 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         setMessage(
             if (trashed) "🗑 사진 ${ids.size}장을 30일 휴지통으로 옮겼어요. ♻️ 휴지통 복원 버튼으로 30일 안에 되돌릴 수 있어요."
             else "사진 ${ids.size}장을 정리했어요."
+        )
+        if (trashed) loadTrash()
+    }
+
+    private fun finishDeleteVideos(ids: List<Long>, trashed: Boolean) {
+        deleteIsVideo = false
+        if (ids.isEmpty()) {
+            setMessage("삭제된 동영상이 없어요.")
+            return
+        }
+        val idSet = ids.toSet()
+        _state.update { st ->
+            st.copy(
+                allVideos = st.allVideos.filterNot { it.id in idSet },
+                videoSelectedIds = st.videoSelectedIds - idSet
+            )
+        }
+        setMessage(
+            if (trashed) "🗑 동영상 ${ids.size}개를 30일 휴지통으로 옮겼어요. ♻️ 휴지통 복원 버튼으로 30일 안에 되돌릴 수 있어요."
+            else "동영상 ${ids.size}개를 정리했어요."
         )
         if (trashed) loadTrash()
     }
@@ -1785,6 +2043,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         analysisJob?.cancel()
         regroupJob?.cancel()
         gpsEnrichJob?.cancel()
+        loadVideosJob?.cancel()
         analyzer.close()
         // 대기 중인 저장이 모두 끝난 뒤 마지막 세션과 메모를 한 번 더 남긴다 (분석 중 닫혀도 이어하기 유지)
         runCatching {
@@ -1820,5 +2079,12 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) ==
                 PackageManager.PERMISSION_GRANTED
         }
+
+        /** 🎬 v1.8.0 동영상 접근 권한 — Android 13+ READ_MEDIA_VIDEO, Android 12 이하 READ_EXTERNAL_STORAGE */
+        fun requiredVideoPermission(): String =
+            VideoCleanup.requiredPermission(Build.VERSION.SDK_INT)
+
+        fun hasVideoPermission(context: Context): Boolean =
+            ContextCompat.checkSelfPermission(context, requiredVideoPermission()) == PackageManager.PERMISSION_GRANTED
     }
 }

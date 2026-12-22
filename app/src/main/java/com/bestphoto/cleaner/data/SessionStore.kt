@@ -14,8 +14,8 @@ import java.nio.charset.StandardCharsets
  * - 분석 진행/완료 여부 (앱을 나가도 분석을 이어서 재개하기 위함)
  */
 data class PersistedSession(
-    /** 저장 형식 버전 (v1 = v1.4.1 이전, v2 = v1.5.0, v3 = v1.6.0, v4 = v1.7.0 — 장르·취향 학습 추가) */
-    val version: Int = 4,
+    /** 저장 형식 버전 (v1 = v1.4.1 이전, v2 = v1.5.0, v3 = v1.6.0, v4 = v1.7.0 — 장르·취향 학습 추가, v5 = v1.8.0 — 수동 정리 큐·동영상 정렬 추가) */
+    val version: Int = 5,
     val tab: String = "MEMORY",
     val mode: String = "person",
     val sensitivity: String = "normal",
@@ -49,7 +49,13 @@ data class PersistedSession(
     /** 🎨 v1.7.0 장르별 가중치 프리셋: auto / baby / travel / event */
     val photoGenre: String = "auto",
     /** 🧠 v1.7.0 내 취향 학습 프로필 (없으면 빈 프로필) */
-    val tasteProfile: TasteProfile = TasteProfile()
+    val tasteProfile: TasteProfile = TasteProfile(),
+    /** 📦 v1.8.0 빠진 사진 → '정리 대상에 포함' 수동 정리 큐 사진 id */
+    val manualQueueIds: List<Long> = emptyList(),
+    /** 🎬 v1.8.0 동영상 정렬 기준: size / newest / oldest / longest */
+    val videoSort: String = "size",
+    /** 🎬 v1.8.0 동영상 최소 용량 칩: all / mb50 / mb200 */
+    val videoMinSize: String = "all"
 )
 
 /** 세션 상태를 앱 내부 저장소(context.filesDir/photo_session.json)에만 저장한다. */
@@ -82,7 +88,7 @@ class SessionStore(context: Context) {
 
     companion object {
         const val FILE_NAME = "photo_session.json"
-        private const val FORMAT_VERSION = 4
+        private const val FORMAT_VERSION = 5
         private const val OLDEST_SUPPORTED = 1
 
         private fun longArray(ids: Collection<Long>): JSONArray {
@@ -123,6 +129,9 @@ class SessionStore(context: Context) {
             o.put("pickPref", s.pickPref)
             o.put("photoGenre", s.photoGenre)
             o.put("taste", encodeTaste(s.tasteProfile))
+            o.put("manualQueueIds", longArray(s.manualQueueIds))
+            o.put("videoSort", s.videoSort)
+            o.put("videoMinSize", s.videoMinSize)
             return o.toString()
         }
 
@@ -186,7 +195,10 @@ class SessionStore(context: Context) {
                     outingStrength = o.optString("outingStrength", "relaxed").takeIf { it.isNotEmpty() } ?: "relaxed",
                     pickPref = o.optString("pickPref", "auto").takeIf { it.isNotEmpty() } ?: "auto",
                     photoGenre = o.optString("photoGenre", "auto").takeIf { it.isNotEmpty() } ?: "auto",
-                    tasteProfile = parseTaste(o.optJSONObject("taste"))
+                    tasteProfile = parseTaste(o.optJSONObject("taste")),
+                    manualQueueIds = parseLongs(o.optJSONArray("manualQueueIds")),
+                    videoSort = o.optString("videoSort", "size").takeIf { it.isNotEmpty() } ?: "size",
+                    videoMinSize = o.optString("videoMinSize", "all").takeIf { it.isNotEmpty() } ?: "all"
                 )
             }
         } catch (_: Throwable) {

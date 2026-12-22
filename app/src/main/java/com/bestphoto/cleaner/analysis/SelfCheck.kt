@@ -2,6 +2,8 @@ package com.bestphoto.cleaner.analysis
 
 import android.net.Uri
 import com.bestphoto.cleaner.data.CachedFeature
+import com.bestphoto.cleaner.data.FastScrollMath
+import com.bestphoto.cleaner.data.GalleryVideo
 import com.bestphoto.cleaner.data.DeleteReviewRules
 import com.bestphoto.cleaner.data.FeatureCacheStore
 import com.bestphoto.cleaner.data.GalleryPhoto
@@ -1411,6 +1413,169 @@ object SelfCheck {
                     "💾 SessionStore v4 왕복(장르·취향) · v3 하위 호환(v1.7.0)",
                     ok,
                     "v4 왕복(장르·5건 학습·가중치·누적합 일치)=$roundOk · v3(필드 없음)→자동·빈 프로필=$oldOk · 저장 ${encoded.length}바이트"
+                )
+            )
+        }
+
+        // 49) ⚡ v1.8.0 FastScrollMath — 패스트 스크롤 위치·손잡이 길이·말풍선 문구
+        run {
+            val top = 20f
+            val h = 600f
+            val iTop = FastScrollMath.indexAt(top, top, h, 101)
+            val iMid = FastScrollMath.indexAt(top + 300f, top, h, 101)
+            val iBottom = FastScrollMath.indexAt(9_999f, top, h, 101)
+            val iClamp = FastScrollMath.indexAt(-50f, top, h, 101)
+            val f0 = FastScrollMath.fraction(0, 101)
+            val f1 = FastScrollMath.fraction(100, 101)
+            val fHalf = FastScrollMath.fraction(50, 101)
+            val thumbBig = FastScrollMath.thumbLengthPx(h, 20, 100, 44f)
+            val thumbMin = FastScrollMath.thumbLengthPx(h, 5, 100, 44f)
+            val thumbFull = FastScrollMath.thumbLengthPx(h, 100, 100, 44f)
+            val thumbTop = FastScrollMath.thumbTopPx(h, thumbBig, 0.5f)
+            val ok = iTop == 0 && iMid == 50 && iBottom == 100 && iClamp == 0 &&
+                f0 == 0f && f1 == 1f && kotlin.math.abs(fHalf - 0.5f) < 0.01f &&
+                thumbBig == 120f && thumbMin == 44f && thumbFull == 600f && kotlin.math.abs(thumbTop - 240f) < 0.01f &&
+                FastScrollMath.isScrollable(100, 20) && !FastScrollMath.isScrollable(20, 20) && !FastScrollMath.isScrollable(0, 10) &&
+                FastScrollMath.bubbleLabel(null, 33, 120) == "34 / 120" &&
+                FastScrollMath.bubbleLabel("2026년 11월", 33, 120) == "2026년 11월 · 34 / 120" &&
+                FastScrollMath.friendlyMonth("2026.12") == "2026년 12월" &&
+                FastScrollMath.friendlyMonth("2026년") == "2026년" &&
+                FastScrollMath.friendlyMonth("unknown") == null
+            results.add(
+                Result(
+                    "⚡ 패스트 스크롤 위치·손잡이·말풍선 계산(v1.8.0)",
+                    ok,
+                    "위치→인덱스 위=$iTop·중간=$iMid·아래=$iBottom·범위밖=$iClamp · 비율 $f0/$fHalf/$f1 · 손잡이길이 크게=${thumbBig.toInt()} 최소=${thumbMin.toInt()} 꽉참=${thumbFull.toInt()} · 위오프셋=${thumbTop.toInt()} · 스크롤가능=${FastScrollMath.isScrollable(100, 20)}/${FastScrollMath.isScrollable(20, 20)} · 말풍선='${FastScrollMath.bubbleLabel("2026년 11월", 33, 120)}'"
+                )
+            )
+        }
+
+        // 50) 📦 v1.8.0 MissingPhotos — 빠진 사진 분류(제외 폴더·그룹 풀기·단독·분석 전) + 수동 정리 큐 포함
+        run {
+            val now = 1_800_000_000_000L
+            val day = 86_400_000L
+            fun gp(id: Long, daysAgo: Int, bucket: String) = GalleryPhoto(
+                id = id, uri = Uri.parse("content://test/p$id"), displayName = "P$id.jpg",
+                dateTakenMs = now - daysAgo * day, dateModifiedMs = now - daysAgo * day,
+                bucketId = "b$id", bucketName = bucket, width = 10, height = 10,
+                sizeBytes = 1_000L, mimeType = "image/jpeg"
+            )
+            val visible = listOf(gp(1, 1, "카메라"), gp(2, 2, "카메라"), gp(3, 3, "카메라"), gp(4, 4, "카메라"))
+            val all = visible + listOf(gp(5, 5, "EPIK"), gp(20, 500, "EPIK"))
+            val excludedScope = MissingPhotos.scopeExcluded(all, setOf("EPIK"), albumId = null, periodDays = 30, yearFilter = null, nowMs = now)
+            val exOk = excludedScope.map { it.id } == listOf(5L) &&
+                MissingPhotos.scopeExcluded(all, emptySet(), null, 0, null, now).isEmpty() &&
+                MissingPhotos.scopeExcluded(all, setOf("EPIK"), null, 0, null, now).map { it.id }.toSet() == setOf(5L, 20L)
+            val items = MissingPhotos.classify(
+                visiblePhotos = visible,
+                excludedFolderPhotos = excludedScope,
+                groupedIds = setOf(1L),
+                ungroupedIds = setOf(3L),
+                manualQueueIds = setOf(2L),
+                analyzed = true
+            )
+            val ids = items.map { it.photo.id }
+            val reasonOf = items.associate { it.photo.id to it.reason }
+            val classOk = ids == listOf(5L, 3L, 2L, 4L) && 1L !in ids &&
+                reasonOf[5L] == MissingReason.EXCLUDED_FOLDER && reasonOf[3L] == MissingReason.UNGROUPED &&
+                reasonOf[2L] == MissingReason.NO_GROUP && reasonOf[4L] == MissingReason.NO_GROUP &&
+                items.first { it.photo.id == 2L }.included && !items.first { it.photo.id == 4L }.included
+            val pend = MissingPhotos.classify(visible, excludedScope, groupedIds = setOf(1L), ungroupedIds = emptySet(), manualQueueIds = emptySet(), analyzed = false)
+            val pendOk = pend.size == 5 && pend.count { it.reason == MissingReason.NOT_ANALYZED } == 4 &&
+                pend.count { it.reason == MissingReason.EXCLUDED_FOLDER } == 1
+            val counts = MissingPhotos.reasonCounts(items)
+            val inc2 = MissingPhotos.include(setOf(2L), listOf(2L, 3L, 4L), favoriteIds = setOf(4L))
+            val queueOk = inc2 == setOf(2L, 3L) && MissingPhotos.exclude(inc2, listOf(2L)) == setOf(3L) &&
+                MissingPhotos.includedPhotos(items).map { it.id } == listOf(2L)
+            val filterOk = MissingPhotos.filterByReason(items, MissingReason.NO_GROUP).map { it.photo.id } == listOf(2L, 4L) &&
+                MissingPhotos.filterByReason(items, null).size == 4 &&
+                MissingPhotos.filterByReason(items, null, includedOnly = true).map { it.photo.id } == listOf(2L) &&
+                counts[MissingReason.NO_GROUP] == 2 && counts[MissingReason.EXCLUDED_FOLDER] == 1 && counts[MissingReason.UNGROUPED] == 1
+            val ok = exOk && classOk && pendOk && queueOk && filterOk
+            results.add(
+                Result(
+                    "📦 빠진 사진 분류(제외폴더·그룹풀기·단독·분석전)·수동 정리 큐(v1.8.0)",
+                    ok,
+                    "분류 순서=$ids · 사유=${ids.map { reasonOf[it]?.key }} · 제외폴더 범위 30일=${excludedScope.map { it.id }} · 분석전 ${pend.size}개(대기 ${pend.count { it.reason == MissingReason.NOT_ANALYZED }}·제외폴더 ${pend.count { it.reason == MissingReason.EXCLUDED_FOLDER }})=$pendOk · 큐 포함=${inc2.sorted()}·제외=${MissingPhotos.exclude(inc2, listOf(2L)).sorted()} · 필터·개수=$filterOk"
+                )
+            )
+        }
+
+        // 51) 🎬 v1.8.0 VideoCleanup — 동영상 정렬 4종·최소 용량 칩·용량 합계·재생 시간·권한 체크
+        run {
+            val base = 1_800_000_000_000L
+            fun video(id: Long, dateMs: Long, durMs: Long, size: Long, bucket: String) = GalleryVideo(
+                id = id, uri = Uri.parse("content://test/v$id"), displayName = "VID$id.mp4",
+                dateTakenMs = dateMs, dateModifiedMs = dateMs, bucketId = "b$id", bucketName = bucket,
+                width = 1920, height = 1080, durationMs = durMs, sizeBytes = size, mimeType = "video/mp4"
+            )
+            val mb = 1024L * 1024L
+            val vids = listOf(
+                video(1, base - 1000, 30_000L, 10 * mb, "카메라"),
+                video(2, base - 2000, 90_000L, 300 * mb, "카메라"),
+                video(3, base - 3000, 600_000L, 120 * mb, "다운로드"),
+                video(4, base - 4000, 10_000L, 60 * mb, "EPIK"),
+                video(5, base, 3_723_000L, 700 * mb, "카메라")
+            )
+            val bySize = VideoCleanup.apply(vids, VideoSort.SIZE_DESC).map { it.id }
+            val newest = VideoCleanup.apply(vids, VideoSort.NEWEST).map { it.id }
+            val oldest = VideoCleanup.apply(vids, VideoSort.OLDEST).map { it.id }
+            val longest = VideoCleanup.apply(vids, VideoSort.LONGEST).map { it.id }
+            val big50 = VideoCleanup.apply(vids, VideoSort.SIZE_DESC, VideoMinSize.MB50).map { it.id }
+            val big200 = VideoCleanup.apply(vids, VideoSort.SIZE_DESC, VideoMinSize.MB200).map { it.id }
+            val noEpik = VideoCleanup.apply(vids, VideoSort.SIZE_DESC, VideoMinSize.ALL, excludedBuckets = setOf("EPIK")).map { it.id }
+            val total = VideoCleanup.totalBytes(vids)
+            val selBytes = VideoCleanup.totalBytes(VideoCleanup.selectedVideos(vids, setOf(2L, 5L)))
+            val durOk = VideoCleanup.formatDuration(30_000L) == "00:30" &&
+                VideoCleanup.formatDuration(623_000L) == "10:23" &&
+                VideoCleanup.formatDuration(3_723_000L) == "1:02:03" &&
+                VideoCleanup.formatDuration(0L) == "--:--"
+            val permOk = VideoCleanup.requiredPermission(33) == "android.permission.READ_MEDIA_VIDEO" &&
+                VideoCleanup.requiredPermission(34) == "android.permission.READ_MEDIA_VIDEO" &&
+                VideoCleanup.requiredPermission(32) == "android.permission.READ_EXTERNAL_STORAGE" &&
+                VideoCleanup.requiredPermission(26) == "android.permission.READ_EXTERNAL_STORAGE"
+            val keyOk = VideoSort.fromKey("longest") == VideoSort.LONGEST && VideoSort.fromKey(null) == VideoSort.SIZE_DESC &&
+                VideoMinSize.fromKey("mb200") == VideoMinSize.MB200 && VideoMinSize.fromKey(null) == VideoMinSize.ALL
+            val ok = bySize == listOf(5L, 2L, 3L, 4L, 1L) && newest == listOf(5L, 1L, 2L, 3L, 4L) &&
+                oldest == listOf(4L, 3L, 2L, 1L, 5L) && longest == listOf(5L, 3L, 2L, 1L, 4L) &&
+                big50 == listOf(5L, 2L, 3L, 4L) && big200 == listOf(5L, 2L) && noEpik == listOf(5L, 2L, 3L, 1L) &&
+                total == 1190 * mb && selBytes == 1000 * mb && durOk && permOk && keyOk
+            results.add(
+                Result(
+                    "🎬 동영상 정렬 4종·용량 칩(50/200MB)·용량 합계·재생시간·권한(v1.8.0)",
+                    ok,
+                    "용량순=$bySize · 최신=$newest · 오래된=$oldest · 긴영상=$longest · 50MB+=$big50 · 200MB+=$big200 · EPIK제외=$noEpik · 합계=${formatMb(total)}MB 선택=${formatMb(selBytes)}MB · 시간 ${VideoCleanup.formatDuration(623_000L)}/${VideoCleanup.formatDuration(3_723_000L)}/$durOk · API33=${VideoCleanup.requiredPermission(33).substringAfterLast('.')} API32=${VideoCleanup.requiredPermission(32).substringAfterLast('.')}"
+                )
+            )
+        }
+
+        // 52) 💾 v1.8.0 SessionStore v5 — 수동 정리 큐·동영상 정렬 왕복 · v4/v1 하위 호환
+        run {
+            val saved = PersistedSession(
+                version = 5, tab = "VIDEOS", mode = "travel", keptIds = listOf(1L, 2L),
+                manualQueueIds = listOf(5L, 9L), videoSort = "longest", videoMinSize = "mb200"
+            )
+            val encoded = SessionStore.encode(saved)
+            val back = SessionStore.parse(encoded)
+            val roundOk = back == saved && back?.version == 5 && back.manualQueueIds == listOf(5L, 9L) &&
+                back.videoSort == "longest" && back.videoMinSize == "mb200"
+            val v4json = encoded
+                .replace(Regex(",\\s*\"manualQueueIds\":\\[[^\\]]*\\]"), "")
+                .replace(Regex(",\\s*\"videoSort\":\"[a-z]+\""), "")
+                .replace(Regex(",\\s*\"videoMinSize\":\"[a-z0-9]+\""), "")
+                .replace("\"v\":5", "\"v\":4")
+            val old = SessionStore.parse(v4json)
+            val oldOk = old != null && old.version == 4 && old.manualQueueIds.isEmpty() &&
+                old.videoSort == "size" && old.videoMinSize == "all" && old.keptIds == listOf(1L, 2L)
+            val v1 = SessionStore.parse("{\"v\":1,\"tab\":\"TIMELINE\",\"keptIds\":[3]}")
+            val v1Ok = v1 != null && v1.version == 1 && v1.manualQueueIds.isEmpty() &&
+                v1.videoSort == "size" && v1.videoMinSize == "all" && v1.keptIds == listOf(3L)
+            val ok = roundOk && oldOk && v1Ok
+            results.add(
+                Result(
+                    "💾 SessionStore v5 왕복(수동 정리 큐·동영상 정렬) · v4/v1 하위 호환(v1.8.0)",
+                    ok,
+                    "v5 왕복(큐 [5,9]·longest·mb200)=$roundOk · v4(필드 없음)→빈 큐·기본 정렬=$oldOk · v1 최소 세션=$v1Ok · 저장 ${encoded.length}바이트"
                 )
             )
         }

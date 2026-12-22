@@ -223,7 +223,28 @@ enum class PickCountPref(val key: String, val label: String, val fixed: Int) {
     }
 }
 
-/** MediaStore OS 휴지통에 들어 있는 사진 한 장 (v1.5.0 · Android 11/API 30+ 전용) */
+/**
+ * 🎬 v1.8.0 MediaStore에서 읽어온 기기 내 동영상 한 개의 메타데이터.
+ * 사진과 달리 용량·재생 시간이 정리의 핵심 기준이 된다(인터넷 권한 없이 기기 안에서만 조회).
+ */
+data class GalleryVideo(
+    val id: Long,
+    val uri: Uri,
+    val displayName: String,
+    /** 촬영 시각(밀리초). DATE_TAKEN이 없으면 DATE_MODIFIED(초 → 밀리초)로 대체 */
+    val dateTakenMs: Long,
+    val dateModifiedMs: Long,
+    val bucketId: String,
+    val bucketName: String,
+    val width: Int,
+    val height: Int,
+    /** 재생 시간(밀리초). 알 수 없으면 0 */
+    val durationMs: Long,
+    val sizeBytes: Long,
+    val mimeType: String
+)
+
+/** MediaStore OS 휴지통에 들어 있는 사진(또는 동영상) 한 건 (v1.5.0 · Android 11/API 30+ 전용) */
 data class TrashedPhoto(
     val id: Long,
     val uri: Uri,
@@ -232,7 +253,9 @@ data class TrashedPhoto(
     val dateTakenMs: Long,
     val sizeBytes: Long,
     /** 자동 완전 삭제까지 남은 만료 시각(밀리초, DATE_EXPIRES). 0이면 알 수 없음 */
-    val expiresAtMs: Long
+    val expiresAtMs: Long,
+    /** 🎬 v1.8.0 동영상이면 true. 동영상은 사진 id와 겹치지 않게 id를 음수로 저장한다 */
+    val isVideo: Boolean = false
 )
 
 /** 사진 보기 크기: 1열 큰 피드 / 2열 큰 카드 / 3열 모아보기 / 4열 모아보기(v1.4.0) */
