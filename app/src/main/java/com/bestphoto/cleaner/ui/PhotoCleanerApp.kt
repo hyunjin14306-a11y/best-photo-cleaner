@@ -265,6 +265,16 @@ fun PhotoCleanerApp(viewModel: PhotoCleanerViewModel = viewModel()) {
                 }
             }
 
+            // 🗜 v1.8.2 JPG 최적화: 변환 성공 + 더 작아진 원본만 30일 휴지통으로 (OS 확인창)
+            is DeletePlan.TrashOptimizedOriginals -> {
+                try {
+                    deleteSenderLauncher.launch(IntentSenderRequest.Builder(plan.sender).build())
+                    viewModel.consumePlan()
+                } catch (t: Throwable) {
+                    viewModel.onDeleteLaunchFailed(t.message)
+                }
+            }
+
             else -> Unit
         }
     }
@@ -664,7 +674,13 @@ private fun HomeScreen(
                                 bytes = timelineSelectedBytes,
                                 onFavorite = { viewModel.favoriteMany(timelineSelectedPhotos.map { it.id }) },
                                 onKeep = { viewModel.keepTimelineMany(timelineSelectedPhotos.map { it.id }) },
-                                onDelete = { openReview(PhotoCleanerViewModel.DeleteOrigin.TIMELINE, timelineSelectedPhotos) }
+                                onDelete = { openReview(PhotoCleanerViewModel.DeleteOrigin.TIMELINE, timelineSelectedPhotos) },
+                                onOptimize = {
+                                    viewModel.openJpgOptimizer(
+                                        timelineSelectedPhotos.map { it.id },
+                                        "정리 보기 선택 ${timelineSelectedPhotos.size}장"
+                                    )
+                                }
                             )
                         }
                     } else if (state.phase == Phase.RESULT && deletePhotos.isNotEmpty()) {
@@ -683,7 +699,13 @@ private fun HomeScreen(
                             onFavorite = { viewModel.favoriteMissingMany(missingSelectedPhotos.map { it.id }) },
                             onKeep = { viewModel.keepMissingMany(missingSelectedPhotos.map { it.id }) },
                             onInclude = { viewModel.includeMissing(missingSelectedPhotos.map { it.id }) },
-                            onDelete = { openReview(PhotoCleanerViewModel.DeleteOrigin.MISSING, missingSelectedPhotos) }
+                            onDelete = { openReview(PhotoCleanerViewModel.DeleteOrigin.MISSING, missingSelectedPhotos) },
+                            onOptimize = {
+                                viewModel.openJpgOptimizer(
+                                    missingSelectedPhotos.map { it.id },
+                                    "📦 빠진 사진 선택 ${missingSelectedPhotos.size}장"
+                                )
+                            }
                         )
                     }
                 }
@@ -707,7 +729,13 @@ private fun HomeScreen(
                             bytes = timelineSelectedBytes,
                             onFavorite = { viewModel.favoriteMany(timelineSelectedPhotos.map { it.id }) },
                             onKeep = { viewModel.keepTimelineMany(timelineSelectedPhotos.map { it.id }) },
-                            onDelete = { openReview(PhotoCleanerViewModel.DeleteOrigin.TIMELINE, timelineSelectedPhotos) }
+                            onDelete = { openReview(PhotoCleanerViewModel.DeleteOrigin.TIMELINE, timelineSelectedPhotos) },
+                            onOptimize = {
+                                viewModel.openJpgOptimizer(
+                                    timelineSelectedPhotos.map { it.id },
+                                    "선택한 ${timelineSelectedPhotos.size}장"
+                                )
+                            }
                         )
                     }
                 }
@@ -779,7 +807,8 @@ private fun HomeScreen(
                         }
                     },
                     onOpenTaste = { showTaste = true },
-                    onOpenAutoCull = { title, photos -> autoCullRequest = AutoCullRequest(title, photos) }
+                    onOpenAutoCull = { title, photos -> autoCullRequest = AutoCullRequest(title, photos) },
+                    onOpenJpgBatch = { viewModel.openJpgBatch("✨ 추천 화면 대용량 일괄") }
                 )
 
                 HomeTab.MISSING -> MissingTabScreen(
@@ -1046,6 +1075,15 @@ private fun HomeScreen(
                 autoCullRequest = null
             },
             onDismiss = { autoCullRequest = null }
+        )
+    }
+
+    // 🗜 v1.8.2 JPG 용량 최적화 시트 — 선택한 사진만 변환 / 대용량 일괄 추천
+    if (state.jpgOptimize != null) {
+        JpgOptimizeSheet(
+            state = state,
+            viewModel = viewModel,
+            onDismiss = viewModel::closeJpgOptimizer
         )
     }
 }
@@ -1516,6 +1554,7 @@ private fun CompactDashboardBar(
     onOpenFolderExclude: () -> Unit,
     trashCount: Int = 0,
     onOpenTrash: () -> Unit = {},
+    onOpenJpgBatch: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -1604,6 +1643,26 @@ private fun CompactDashboardBar(
                         softWrap = false,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                     )
+                }
+                // 🗜 v1.8.2 별도 상단 진입 버튼 — 대용량 일괄 추천 JPG 용량 줄이기
+                if (onOpenJpgBatch != null) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onOpenJpgBatch)
+                    ) {
+                        Text(
+                            "🗜 용량 줄이기",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
                 }
                 if (onOpenPick != null && yearFilter != null) {
                     Surface(
@@ -1880,7 +1939,8 @@ private fun TimelineSelectionBar(
     bytes: Long,
     onFavorite: () -> Unit,
     onKeep: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onOptimize: () -> Unit = {}
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -1929,6 +1989,23 @@ private fun TimelineSelectionBar(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+            // 🗜 v1.8.2 선택한 사진만 JPG 용량 최적화 — 바로 프리셋·원본 처리 시트로
+            OutlinedButton(
+                onClick = onOptimize,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 46.dp),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(
+                    "🗜 선택한 ${count}장 JPG 최적화",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
             }
             Button(
                 onClick = onDelete,
@@ -2474,7 +2551,8 @@ private fun MemoryTabContent(
     cleanupView: CleanupView = CleanupView.RECOMMEND,
     onSelectCleanup: (CleanupView) -> Unit = {},
     onOpenTaste: () -> Unit = {},
-    onOpenAutoCull: (String, List<ScoredPhoto>) -> Unit = { _, _ -> }
+    onOpenAutoCull: (String, List<ScoredPhoto>) -> Unit = { _, _ -> },
+    onOpenJpgBatch: () -> Unit = {}
 ) {
     val statText = when (state.phase) {
         Phase.RESULT -> "${yearTotal}장 · 정리 ${deleteCount}장 (${formatBytes(deleteBytes)})"
@@ -2569,7 +2647,8 @@ private fun MemoryTabContent(
                         onOpenPick = onOpenPick,
                         onOpenFolderExclude = onOpenFolderExclude,
                         trashCount = trashCount,
-                        onOpenTrash = onOpenTrash
+                        onOpenTrash = onOpenTrash,
+                        onOpenJpgBatch = onOpenJpgBatch
                     )
                     CalendarCard(
                         calYear = calYear,
@@ -2650,6 +2729,12 @@ private fun MemoryTabContent(
                                 onClick = { onOpenAutoCull("전체 사진 ${allScored.size}장", allScored) }
                             )
                         }
+                        // 🗜 v1.8.2 JPG 용량 최적화 — 해상도는 크게 변하지 않고 가볍게 (원본 유지 기본)
+                        ActionPill(
+                            text = "🗜 용량 줄이기 (JPG 최적화)",
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = onOpenJpgBatch
+                        )
                         if (settingsOpen) {
                             ControlsCard(state, viewModel)
                             Card(
@@ -2912,7 +2997,8 @@ private fun MemoryTabContent(
                         onToggleAll = {
                             if (cleanupShots.all { it.id in state.timelineSelectedIds }) viewModel.clearTimelineSelection()
                             else viewModel.selectTimelineMany(cleanupShots.map { it.id })
-                        }
+                        },
+                        onOpenJpgBatch = onOpenJpgBatch
                     )
                 }
                 if (cleanupShots.isEmpty()) {
@@ -2950,7 +3036,8 @@ private fun MemoryTabContent(
                         onToggleAll = {
                             if (cleanupLarge.all { it.id in state.timelineSelectedIds }) viewModel.clearTimelineSelection()
                             else viewModel.selectTimelineMany(cleanupLarge.map { it.id })
-                        }
+                        },
+                        onOpenJpgBatch = onOpenJpgBatch
                     )
                 }
                 if (cleanupLarge.isEmpty()) {
@@ -3020,7 +3107,8 @@ private fun CleanupHeader(
     onToggleAll: () -> Unit,
     chips: List<Pair<Int, String>> = emptyList(),
     selectedChip: Int = 0,
-    onSelectChip: (Int) -> Unit = {}
+    onSelectChip: (Int) -> Unit = {},
+    onOpenJpgBatch: (() -> Unit)? = null
 ) {
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -3072,8 +3160,29 @@ private fun CleanupHeader(
                     if (allSelected) "선택 해제" else "전체 선택",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
-                    maxLines = 1
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
                 )
+            }
+            // 🗜 v1.8.2 정리 보기에서 대용량 일괄 JPG 최적화로 바로 진입
+            if (onOpenJpgBatch != null) {
+                OutlinedButton(
+                    onClick = onOpenJpgBatch,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        "🗜 용량 줄이기 (JPG 최적화)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
         }
     }
@@ -4619,7 +4728,8 @@ private fun TimelineScreen(
                             excludedCount = excludedCount,
                             onSelectYear = viewModel::setYearFilter,
                             onOpenPick = onOpenPick,
-                            onOpenFolderExclude = onOpenFolderExclude
+                            onOpenFolderExclude = onOpenFolderExclude,
+                            onOpenJpgBatch = { viewModel.openJpgBatch("📅 타임라인 대용량 일괄") }
                         )
                         CalendarCard(
                             calYear = calYear,
@@ -5452,7 +5562,8 @@ private fun FavoritesScreen(
                         excludedCount = excludedCount,
                         onSelectYear = viewModel::setYearFilter,
                         onOpenPick = onOpenPick,
-                        onOpenFolderExclude = onOpenFolderExclude
+                        onOpenFolderExclude = onOpenFolderExclude,
+                        onOpenJpgBatch = { viewModel.openJpgBatch("⭐ 즐겨찾기 화면 대용량 일괄") }
                     )
                     CalendarCard(
                         calYear = calYear,
@@ -5481,6 +5592,29 @@ private fun FavoritesScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             ViewSizeToggle(selected = state.viewSize, onSelect = viewModel::setViewSize)
+                            // 🗜 v1.8.2 즐겨찾기 선택 상태에서 바로 JPG 최적화 — 즐겨찾기 사진만 시트에 담는다
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.openJpgOptimizer(
+                                        favorites.map { it.id },
+                                        "⭐ 즐겨찾기 ${favorites.size}장"
+                                    )
+                                },
+                                enabled = favorites.isNotEmpty(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 44.dp),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text(
+                                    "🗜 즐겨찾기 ${favorites.size}장 JPG 최적화",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
                         }
                     }
                 }

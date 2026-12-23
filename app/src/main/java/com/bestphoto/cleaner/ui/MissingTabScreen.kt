@@ -440,6 +440,7 @@ internal fun MissingTabScreen(
             onFavorite = { id -> viewModel.favoriteMissingMany(listOf(id)) },
             onKeep = { id -> viewModel.keepMissingMany(listOf(id)) },
             onUnexcludeBucket = { bucket -> viewModel.setExcludedBuckets(state.excludedBuckets - bucket) },
+            onOptimize = { id -> viewModel.openJpgOptimizer(listOf(id), "📦 빠진 사진 크게 보기") },
             onDismiss = { viewerPhotoId = null }
         )
     }
@@ -576,6 +577,7 @@ private fun MissingPhotoViewer(
     onFavorite: (Long) -> Unit,
     onKeep: (Long) -> Unit,
     onUnexcludeBucket: (String) -> Unit,
+    onOptimize: (Long) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     if (items.isEmpty()) return
@@ -783,6 +785,20 @@ private fun MissingPhotoViewer(
                                 softWrap = false
                             )
                         }
+                        // 🗜 v1.8.2 보고 있는 사진 바로 JPG 용량 최적화
+                        OutlinedButton(
+                            onClick = { onOptimize(photo.id) },
+                            modifier = Modifier.heightIn(min = 46.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(
+                                "🗜 JPG 최적화",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                         if (excludedFolder && photo.bucketName in excludedBuckets) {
                             OutlinedButton(
                                 onClick = { onUnexcludeBucket(photo.bucketName) },
@@ -822,7 +838,8 @@ internal fun MissingSelectionBar(
     onFavorite: () -> Unit,
     onKeep: () -> Unit,
     onInclude: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onOptimize: () -> Unit = {}
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -863,6 +880,21 @@ internal fun MissingSelectionBar(
                 ) {
                     Text(
                         "🙆 보관(남김)",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                // 🗜 v1.8.2 선택한 사진만 JPG 용량 최적화
+                OutlinedButton(
+                    onClick = onOptimize,
+                    modifier = Modifier.heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp)
+                ) {
+                    Text(
+                        "🗜 JPG 최적화",
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
                         maxLines = 1,

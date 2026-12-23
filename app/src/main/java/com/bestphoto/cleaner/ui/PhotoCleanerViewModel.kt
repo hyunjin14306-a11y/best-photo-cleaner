@@ -12,6 +12,13 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.bestphoto.cleaner.analysis.ClusteredPhoto
+import com.bestphoto.cleaner.analysis.JpgBatchFilter
+import com.bestphoto.cleaner.analysis.JpgItemResult
+import com.bestphoto.cleaner.analysis.JpgItemStatus
+import com.bestphoto.cleaner.analysis.JpgOptimizeReport
+import com.bestphoto.cleaner.analysis.JpgOptimizeRules
+import com.bestphoto.cleaner.analysis.JpgOptimizer
+import com.bestphoto.cleaner.analysis.JpgPreset
 import com.bestphoto.cleaner.analysis.MemoryRecommendation
 import com.bestphoto.cleaner.analysis.MissingPhotos
 import com.bestphoto.cleaner.analysis.OutingPicker
@@ -143,6 +150,9 @@ sealed interface DeletePlan {
     /** ♻️ OS 휴지통 복원 확인창 (createTrashRequest(..., false)) — v1.5.0 */
     data class RestoreTrashed(val sender: IntentSender, val ids: List<Long>) : DeletePlan
 
+    /** 🗜 v1.8.2 JPG 최적화: 변환 성공 + 용량이 줄어든 원본만 OS 30일 휴지통으로 보내는 확인창 */
+    data class TrashOptimizedOriginals(val sender: IntentSender, val count: Int) : DeletePlan
+
     data object None : DeletePlan
 }
 
@@ -238,7 +248,42 @@ data class UiState(
     /** 📍 사진 위치 정보(ACCESS_MEDIA_LOCATION) 권한 허용 여부 — 선택 권한, 없어도 날짜·시간으로 동작 */
     val hasLocationPermission: Boolean = false,
     /** 📍 기존 캐시에 GPS 보강 중 여부 */
-    val gpsEnriching: Boolean = false
+    val gpsEnriching: Boolean = false,
+    /** 🗜 v1.8.2 JPG 용량 최적화 시트 상태 (null이면 닫힘) */
+    val jpgOptimize: JpgOptimizeState? = null
+)
+
+/** 🗜 v1.8.2 JPG 최적화 진입 방식 — ① 선택한 사진만 / ② 대용량 일괄 추천 */
+enum class JpgOptimizeMode { SELECTED, BATCH }
+
+/** 🗜 v1.8.2 JPG 용량 최적화 시트 상태 */
+data class JpgOptimizeState(
+    val mode: JpgOptimizeMode = JpgOptimizeMode.BATCH,
+    val sourceLabel: String = "",
+    /** SELECTED 모드: 시트가 다루는 사진 id (선택 해제한 사진도 목록에는 남는다) */
+    val candidateIds: List<Long> = emptyList(),
+    val selectedIds: Set<Long> = emptySet(),
+    val filter: JpgBatchFilter = JpgBatchFilter.MB3,
+    val protectFavorites: Boolean = true,
+    val preset: JpgPreset = JpgPreset.KEEP85,
+    /** false = 🛡️ 원본 유지 · 변환본 새로 저장(기본 안전값) / true = ♻️ 원본을 OS 30일 휴지통으로 */
+    val trashOriginals: Boolean = false,
+    val running: Boolean = false,
+    val cancelRequested: Boolean = false,
+    val total: Int = 0,
+    val done: Int = 0,
+    val savedBytes: Long = 0L,
+    val converted: Int = 0,
+    val skipped: Int = 0,
+    val failed: Int = 0,
+    val finished: Boolean = false,
+    val cancelled: Boolean = false,
+    val report: JpgOptimizeReport? = null,
+    val trashRequested: Boolean = false,
+    val trashCount: Int = 0,
+    /** null = 확인창 대기/해당 없음 · true = 휴지통 이동 승인 · false = 사용자가 취소 */
+    val trashApproved: Boolean? = null,
+    val error: String? = null
 )
 
 class PhotoCleanerViewModel(application: Application) : AndroidViewModel(application) {
@@ -273,8 +318,12 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     private var analysisDone = false
     private val saveExecutor = Executors.newSingleThreadExecutor()
 
-    private enum class DeleteChannel { NONE, SYSTEM, LEGACY, RESTORE }
+    private enum class DeleteChannel { NONE, SYSTEM, LEGACY, RESTORE, JPG_TRASH }
     enum class DeleteOrigin { MEMORY, TIMELINE, MISSING, VIDEO }
+    /** ♻️ JPG 최적화 원본 휴지통 확인창을 기다리는 id · Android 9 이하 쓰기 권한 대기 여부 */
+    private var jpgTrashIds: List<Long> = emptyList()
+    private var pendingJpgStart = false
+    private var jpgJob: Job? = null
     private var deleteChannel = DeleteChannel.NONE
     private var deleteUsesTrash = false
     /** 🎬 v1.8.0 이번 삭제 요청이 동영상인지 (allVideos 에서 찾고 allVideos 에서 지운다) */
@@ -1605,6 +1654,340 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         startDeleteUris(targets.map { it.uri }, targets.map { it.id })
     }
 
+    // ── 🗜 v1.8.2 JPG 용량 최적화 (완전 오프라인 · 화질·해상도 프리셋 + 원본 처리 방식 선택) ──────────
+
+    /** ① 선택한 사진만 변환 — 선택 바·뷰어·즐겨찾기에서 넘어온 id 로 시트를 연다 */
+    fun openJpgOptimizer(ids: Collection<Long>, sourceLabel: String) {
+        val st = _state.value
+        val validIds = st.allPhotos.mapTo(HashSet()) { it.id }
+        val targets = ids.distinct().filter { it in validIds }
+        if (targets.isEmpty()) {
+            setMessage("🗜 JPG 최적화할 사진을 먼저 골라 주세요.")
+            return
+        }
+        _state.update {
+            it.copy(
+                jpgOptimize = JpgOptimizeState(
+                    mode = JpgOptimizeMode.SELECTED,
+                    sourceLabel = sourceLabel,
+                    candidateIds = targets,
+                    selectedIds = targets.toSet()
+                )
+            )
+        }
+    }
+
+    /** ② 대용량 일괄 추천 — 조건 필터(3MB+ / 5MB+ / PNG·HEIC만 / 전체 대상)로 후보를 모아 시트를 연다 */
+    fun openJpgBatch(sourceLabel: String = "대용량 일괄 추천") {
+        val st = _state.value
+        val filter = JpgBatchFilter.MB3
+        val candidates = JpgOptimizeRules.batchCandidates(
+            photos = st.allPhotos,
+            filter = filter,
+            favoriteIds = st.favoriteIds,
+            protectFavorites = true,
+            excludedBuckets = st.excludedBuckets
+        )
+        _state.update {
+            it.copy(
+                jpgOptimize = JpgOptimizeState(
+                    mode = JpgOptimizeMode.BATCH,
+                    sourceLabel = sourceLabel,
+                    filter = filter,
+                    protectFavorites = true,
+                    selectedIds = candidates.mapTo(LinkedHashSet()) { it.id }
+                )
+            )
+        }
+    }
+
+    fun toggleJpgSelection(id: Long) {
+        _state.update { cur ->
+            val j = cur.jpgOptimize ?: return@update cur
+            val next = if (id in j.selectedIds) j.selectedIds - id else j.selectedIds + id
+            cur.copy(jpgOptimize = j.copy(selectedIds = next))
+        }
+    }
+
+    fun selectJpgMany(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        _state.update { cur ->
+            val j = cur.jpgOptimize ?: return@update cur
+            cur.copy(jpgOptimize = j.copy(selectedIds = j.selectedIds + ids))
+        }
+    }
+
+    fun clearJpgSelection() {
+        _state.update { cur ->
+            val j = cur.jpgOptimize ?: return@update cur
+            cur.copy(jpgOptimize = j.copy(selectedIds = emptySet()))
+        }
+    }
+
+    /** 일괄 필터 변경 — 새 조건의 후보를 모두 선택한 상태로 시작한다 */
+    fun setJpgFilter(filter: JpgBatchFilter) {
+        val st = _state.value
+        val j = st.jpgOptimize ?: return
+        if (j.running) return
+        val candidates = JpgOptimizeRules.batchCandidates(
+            photos = st.allPhotos,
+            filter = filter,
+            favoriteIds = st.favoriteIds,
+            protectFavorites = j.protectFavorites,
+            excludedBuckets = st.excludedBuckets
+        )
+        _state.update { cur ->
+            cur.copy(jpgOptimize = j.copy(filter = filter, selectedIds = candidates.mapTo(LinkedHashSet()) { it.id }))
+        }
+    }
+
+    /** ⭐ 즐겨찾기 보호 토글 (기본 ON) — 바꾸면 현재 조건 후보를 다시 선택한다 */
+    fun setJpgProtectFavorites(protect: Boolean) {
+        val st = _state.value
+        val j = st.jpgOptimize ?: return
+        if (j.running) return
+        val candidates = JpgOptimizeRules.batchCandidates(
+            photos = st.allPhotos,
+            filter = j.filter,
+            favoriteIds = st.favoriteIds,
+            protectFavorites = protect,
+            excludedBuckets = st.excludedBuckets
+        )
+        _state.update { cur ->
+            cur.copy(jpgOptimize = j.copy(protectFavorites = protect, selectedIds = candidates.mapTo(LinkedHashSet()) { it.id }))
+        }
+    }
+
+    fun setJpgPreset(preset: JpgPreset) {
+        _state.update { cur ->
+            val j = cur.jpgOptimize ?: return@update cur
+            if (j.running) cur else cur.copy(jpgOptimize = j.copy(preset = preset))
+        }
+    }
+
+    fun setJpgTrashOriginals(trash: Boolean) {
+        _state.update { cur ->
+            val j = cur.jpgOptimize ?: return@update cur
+            if (j.running) cur else cur.copy(jpgOptimize = j.copy(trashOriginals = trash))
+        }
+    }
+
+    /** 중단 — 다음 사진으로 넘어가기 전에 멈춘다 (원본 휴지통은 실행하지 않는다) */
+    fun cancelJpgOptimize() {
+        _state.update { cur ->
+            val j = cur.jpgOptimize ?: return@update cur
+            cur.copy(jpgOptimize = j.copy(cancelRequested = true))
+        }
+    }
+
+    /** 시트 닫기 — 진행 중이면 중단 요청만 하고 결과를 본 뒤 닫는다 */
+    fun closeJpgOptimizer() {
+        val j = _state.value.jpgOptimize ?: return
+        if (j.running) {
+            cancelJpgOptimize()
+            return
+        }
+        _state.update { it.copy(jpgOptimize = null) }
+    }
+
+    /** 🗜 JPG 최적화 시작 — 한 장씩 순차 처리 · 진행률·절감량 갱신 · 중단 가능 */
+    fun startJpgOptimize() {
+        val st = _state.value
+        val j = st.jpgOptimize ?: return
+        if (j.running) return
+        val app = getApplication<Application>()
+        val byId = st.allPhotos.associateBy { it.id }
+        val targets: List<GalleryPhoto> = when (j.mode) {
+            JpgOptimizeMode.SELECTED -> j.candidateIds.mapNotNull { byId[it] }.filter { it.id in j.selectedIds }
+            JpgOptimizeMode.BATCH -> JpgOptimizeRules.batchCandidates(
+                photos = st.allPhotos,
+                filter = j.filter,
+                favoriteIds = st.favoriteIds,
+                protectFavorites = j.protectFavorites,
+                excludedBuckets = st.excludedBuckets
+            ).filter { it.id in j.selectedIds }
+        }
+        if (targets.isEmpty()) {
+            setMessage("🗜 변환할 사진을 먼저 선택해 주세요.")
+            return
+        }
+        // Android 9 이하: Pictures 폴더에 쓰려면 저장공간 쓰기 권한이 필요하다
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val granted = ContextCompat.checkSelfPermission(app, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                pendingJpgStart = true
+                _state.update { it.copy(pendingPlan = DeletePlan.NeedWritePermission(targets.size)) }
+                return
+            }
+        }
+        if (jpgJob?.isActive == true) return
+        pendingJpgStart = false
+        val preset = j.preset
+        val trashOriginals = j.trashOriginals
+        _state.update {
+            it.copy(
+                jpgOptimize = j.copy(
+                    running = true,
+                    cancelRequested = false,
+                    total = targets.size,
+                    done = 0,
+                    savedBytes = 0L,
+                    converted = 0,
+                    skipped = 0,
+                    failed = 0,
+                    finished = false,
+                    cancelled = false,
+                    report = null,
+                    trashRequested = false,
+                    trashCount = 0,
+                    trashApproved = null,
+                    error = null
+                )
+            )
+        }
+        jpgJob = viewModelScope.launch {
+            val results = ArrayList<JpgItemResult>()
+            val existing = withContext(Dispatchers.IO) {
+                runCatching { JpgOptimizer.existingNames(app) }.getOrDefault(emptySet())
+            }.toMutableSet()
+            var savedBytes = 0L
+            var converted = 0
+            var skipped = 0
+            var failed = 0
+            var cancelled = false
+            for ((index, photo) in targets.withIndex()) {
+                if (_state.value.jpgOptimize?.cancelRequested == true) {
+                    cancelled = true
+                    break
+                }
+                val res = try {
+                    JpgOptimizer.optimizeOne(app, photo, preset, existing)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    JpgItemResult(
+                        photo.id, photo.displayName, JpgItemStatus.FAILED, photo.sizeBytes,
+                        reason = t.message?.takeIf { it.isNotBlank() } ?: "변환 중 오류가 났어요"
+                    )
+                }
+                results.add(res)
+                when (res.status) {
+                    JpgItemStatus.CONVERTED -> {
+                        converted++
+                        savedBytes += (res.originalBytes - res.newBytes).coerceAtLeast(0L)
+                        existing.add(res.newName)
+                    }
+
+                    JpgItemStatus.SKIPPED -> skipped++
+                    JpgItemStatus.FAILED -> failed++
+                }
+                val doneNow = index + 1
+                _state.update { cur ->
+                    cur.jpgOptimize?.let { jj ->
+                        cur.copy(jpgOptimize = jj.copy(done = doneNow, savedBytes = savedBytes, converted = converted, skipped = skipped, failed = failed))
+                    } ?: cur
+                }
+            }
+            val report = JpgOptimizeRules.reportOf(results)
+            _state.update { cur ->
+                cur.jpgOptimize?.let { jj ->
+                    cur.copy(
+                        jpgOptimize = jj.copy(
+                            running = false,
+                            cancelRequested = false,
+                            finished = true,
+                            cancelled = cancelled,
+                            done = results.size,
+                            report = report,
+                            converted = report.converted,
+                            skipped = report.skipped,
+                            failed = report.failed,
+                            savedBytes = report.savedBytes
+                        )
+                    )
+                } ?: cur
+            }
+            // ♻️ 실제로 변환 성공하고 원본보다 작아진 사진만 OS 30일 휴지통 후보로 넘긴다
+            val trashTargets = if (trashOriginals && !cancelled) JpgOptimizeRules.trashTargetIds(results, true) else emptyList()
+            if (cancelled) {
+                setMessage("⏹ JPG 최적화를 중단했어요 — 변환 완료 ${report.converted}장 · 건너뜀 ${report.skipped}장 · 실패 ${report.failed}장 (원본은 그대로 둬요)")
+            } else if (trashTargets.isNotEmpty()) {
+                requestTrashJpgOriginals(trashTargets)
+            } else {
+                setMessage(
+                    "🗜 JPG 최적화 완료 — " + JpgOptimizeRules.summaryText(report) +
+                        " · 새 파일은 ${JpgOptimizeRules.folderLabel()}에 저장했어요"
+                )
+            }
+        }
+    }
+
+    /** ♻️ 변환 성공 + 더 작아진 원본만 MediaStore.createTrashRequest(resolver, uris, true)로 OS 30일 휴지통 이동 */
+    private fun requestTrashJpgOriginals(ids: List<Long>) {
+        val st = _state.value
+        val byId = st.allPhotos.associateBy { it.id }
+        val uris = ids.mapNotNull { byId[it]?.uri }
+        val report = st.jpgOptimize?.report
+        if (uris.isEmpty()) {
+            if (report != null) setMessage("🗜 JPG 최적화 완료 — " + JpgOptimizeRules.summaryText(report))
+            return
+        }
+        try {
+            val pending = MediaStore.createTrashRequest(
+                getApplication<Application>().contentResolver,
+                uris,
+                true
+            )
+            jpgTrashIds = ids
+            deleteChannel = DeleteChannel.JPG_TRASH
+            _state.update { cur ->
+                cur.copy(
+                    pendingPlan = DeletePlan.TrashOptimizedOriginals(pending.intentSender, uris.size),
+                    jpgOptimize = cur.jpgOptimize?.copy(trashRequested = true, trashCount = uris.size)
+                )
+            }
+        } catch (t: Throwable) {
+            deleteChannel = DeleteChannel.NONE
+            jpgTrashIds = emptyList()
+            _state.update { cur -> cur.copy(jpgOptimize = cur.jpgOptimize?.copy(trashRequested = false, trashCount = 0)) }
+            setMessage("🗜 변환은 끝났지만 원본 휴지통 요청을 만들지 못했어요: ${t.message ?: "알 수 없는 오류"} — 원본은 그대로 있고 변환본은 ${JpgOptimizeRules.folderLabel()}에 있어요.")
+        }
+    }
+
+    /** ♻️ 승인된 JPG 최적화 원본을 갤러리 상태에서 제거 (변환본은 최적화_JPG 폴더에 그대로 남는다) */
+    private fun finishJpgTrash(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        val idSet = ids.toSet()
+        _state.update { st ->
+            val remaining = st.allPhotos.filterNot { it.id in idSet }
+            val filtered = applyFilter(remaining, st.albumId, st.periodDays, st.yearFilter, st.excludedBuckets)
+            st.copy(
+                allPhotos = remaining,
+                filteredPhotos = filtered,
+                timelineSelectedIds = st.timelineSelectedIds - idSet,
+                missingSelectedIds = st.missingSelectedIds - idSet,
+                missingIncludedIds = st.missingIncludedIds - idSet,
+                favoriteIds = st.favoriteIds - idSet,
+                ungroupedIds = st.ungroupedIds - idSet,
+                keptIds = st.keptIds - idSet,
+                notes = st.notes - idSet,
+                swipeUndo = st.swipeUndo.filterNot { it.photoId in idSet },
+                cachedCount = countCached(filtered)
+            )
+        }
+        synchronized(cacheLock) {
+            for (id in idSet) {
+                featureCache.remove(id)
+                featureStamp.remove(id)
+            }
+        }
+        saveNotesAsync()
+        if (_state.value.phase == Phase.RESULT) regroup() else persistSession()
+        loadTrash()
+        setMessage("♻️ JPG 변환을 마친 원본 ${ids.size}장을 30일 휴지통으로 옮겼어요. 변환본은 ${JpgOptimizeRules.folderLabel()}에 있어요.")
+    }
+
     private fun startDeleteUris(uris: List<android.net.Uri>, ids: List<Long>) {
         val resolver = getApplication<Application>().contentResolver
         try {
@@ -1682,6 +2065,12 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onWritePermissionResult(granted: Boolean) {
+        if (pendingJpgStart) {
+            pendingJpgStart = false
+            if (granted) startJpgOptimize()
+            else setMessage("🗜 JPG 최적화 새 파일을 저장하려면 저장공간 쓰기 권한이 필요해요.")
+            return
+        }
         if (granted) {
             continueLegacy()
         } else {
@@ -1728,12 +2117,32 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 deleteChannel = DeleteChannel.NONE
                 if (approved) finishRestore(ids) else setMessage("복원을 취소했어요.")
             }
+
+            DeleteChannel.JPG_TRASH -> {
+                val ids = jpgTrashIds
+                jpgTrashIds = emptyList()
+                deleteChannel = DeleteChannel.NONE
+                if (approved) {
+                    _state.update { cur -> cur.copy(jpgOptimize = cur.jpgOptimize?.copy(trashApproved = true)) }
+                    finishJpgTrash(ids)
+                } else {
+                    _state.update { cur -> cur.copy(jpgOptimize = cur.jpgOptimize?.copy(trashApproved = false)) }
+                    setMessage("원본 휴지통 이동을 취소했어요. 원본은 그대로 있고 변환본은 ${JpgOptimizeRules.folderLabel()}에 저장돼 있어요.")
+                }
+            }
         }
     }
 
     fun onDeleteLaunchFailed(reason: String?) {
         val wasRestore = deleteChannel == DeleteChannel.RESTORE
+        val wasJpgTrash = deleteChannel == DeleteChannel.JPG_TRASH
         deleteChannel = DeleteChannel.NONE
+        if (wasJpgTrash) {
+            jpgTrashIds = emptyList()
+            _state.update { cur -> cur.copy(jpgOptimize = cur.jpgOptimize?.copy(trashRequested = false, trashCount = 0, trashApproved = null)) }
+            setMessage("원본 휴지통 확인창을 열지 못했어요${if (reason.isNullOrBlank()) "" else ": $reason"} — 변환본은 ${JpgOptimizeRules.folderLabel()}에 저장돼 있고 원본은 그대로 있어요.")
+            return
+        }
         pendingSystemIds = emptyList()
         restoreIds = emptyList()
         deleteIsVideo = false
@@ -2044,6 +2453,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         regroupJob?.cancel()
         gpsEnrichJob?.cancel()
         loadVideosJob?.cancel()
+        jpgJob?.cancel()
         analyzer.close()
         // 대기 중인 저장이 모두 끝난 뒤 마지막 세션과 메모를 한 번 더 남긴다 (분석 중 닫혀도 이어하기 유지)
         runCatching {

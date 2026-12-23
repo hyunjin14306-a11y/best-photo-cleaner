@@ -1644,6 +1644,145 @@ object SelfCheck {
             )
         }
 
+        // 55) 🗜 v1.8.2 JPG 최적화 프리셋 3종·긴 변 스케일·OOM 안전 디코딩
+        run {
+            val presetOk = JpgPreset.entries.size == 3 &&
+                JpgPreset.KEEP85.quality == 85 && JpgPreset.KEEP85.maxLongEdge == null &&
+                JpgPreset.KEEP90.quality == 90 && JpgPreset.KEEP90.maxLongEdge == null &&
+                JpgPreset.EDGE2560.quality == 82 && JpgPreset.EDGE2560.maxLongEdge == 2560 &&
+                JpgPreset.fromKey(null) == JpgPreset.KEEP85 && JpgPreset.fromKey("edge2560") == JpgPreset.EDGE2560
+            val keep = JpgOptimizeRules.scaledSize(4000, 3000, JpgPreset.KEEP85.maxLongEdge) == (4000 to 3000)
+            val land = JpgOptimizeRules.scaledSize(4000, 3000, 2560) == (2560 to 1920)
+            val port = JpgOptimizeRules.scaledSize(3000, 4000, 2560) == (1920 to 2560)
+            val small = JpgOptimizeRules.scaledSize(2000, 1500, 2560) == (2000 to 1500)
+            val s12 = JpgOptimizeRules.decodeSampleSize(4000, 3000, null) == 1
+            val s108 = JpgOptimizeRules.decodeSampleSize(12000, 9000, null) == 2
+            val sEdge = JpgOptimizeRules.decodeSampleSize(8000, 6000, 2560) == 2
+            val t108 = JpgOptimizeRules.safeTargetSize(12000, 9000, null)
+            val capOk = t108.first.toLong() * t108.second <= JpgOptimizeRules.MAX_SAFE_DECODE_PIXELS + 10_000L &&
+                t108.first < 12000 && JpgOptimizeRules.safeTargetSize(4000, 3000, null) == (4000 to 3000)
+            val ok = presetOk && keep && land && port && small && s12 && s108 && sEdge && capOk
+            results.add(
+                Result(
+                    "🗜 JPG 최적화 프리셋 3종·긴 변 스케일·OOM 안전 디코딩(v1.8.2)",
+                    ok,
+                    "프리셋 ${JpgPreset.entries.size}종(85/90/82·2560=${JpgPreset.EDGE2560.maxLongEdge}) · " +
+                        "스케일 4000×3000→2560=${land}/${JpgOptimizeRules.scaledSize(4000, 3000, 2560)} · " +
+                        "세로 3000×4000→(${JpgOptimizeRules.scaledSize(3000, 4000, 2560).first},${JpgOptimizeRules.scaledSize(3000, 4000, 2560).second}) · " +
+                        "inSampleSize 12MP=${JpgOptimizeRules.decodeSampleSize(4000, 3000, null)} · 108MP(12000×9000)=${JpgOptimizeRules.decodeSampleSize(12000, 9000, null)} · " +
+                        "2560프리셋 8000px=${JpgOptimizeRules.decodeSampleSize(8000, 6000, 2560)} · " +
+                        "108MP 목표 ${JpgOptimizeRules.safeTargetSize(12000, 9000, null)} (≤32MP)"
+                )
+            )
+        }
+
+        // 56) 🗜 v1.8.2 절감 가드 3% 규칙·완료 리포트(변환/건너뜀/실패·총 절감 GB·%)
+        run {
+            val orig = 1_000_000L
+            val boundary = !JpgOptimizeRules.shouldSave(orig, 970_000L)       // 정확히 3.0% → 저장 안 함(미만)
+            val below = JpgOptimizeRules.shouldSave(orig, 969_999L)          // 3.0001% → 저장
+            val bigger = !JpgOptimizeRules.shouldSave(orig, 1_000_001L)
+            val zero = !JpgOptimizeRules.shouldSave(0L, 100L)
+            val pct = JpgOptimizeRules.savingsPercent(orig, 400_000L) == 60
+            val items = listOf(
+                JpgItemResult(1L, "a.jpg", JpgItemStatus.CONVERTED, 4_000_000L, 1_200_000L, "a_opt.jpg"),
+                JpgItemResult(2L, "b.jpg", JpgItemStatus.CONVERTED, 3_000_000L, 1_000_000L, "b_opt.jpg"),
+                JpgItemResult(3L, "c.jpg", JpgItemStatus.SKIPPED, 800_000L),
+                JpgItemResult(4L, "d.jpg", JpgItemStatus.SKIPPED, 700_000L),
+                JpgItemResult(5L, "e.jpg", JpgItemStatus.FAILED, 900_000L, reason = "디코딩 오류")
+            )
+            val rep = JpgOptimizeRules.reportOf(items)
+            val repOk = rep.converted == 2 && rep.skipped == 2 && rep.failed == 1 &&
+                rep.originalBytes == 7_000_000L && rep.savedBytes == 4_800_000L && rep.percent == 69
+            val sumText = JpgOptimizeRules.summaryText(rep)
+            val sumOk = sumText == "변환 완료 2장 · 건너뜀 2장 · 실패 1장 · 총 절감 4.6 MB (69%)"
+            val gbRep = JpgOptimizeReport(10, 0, 1, 3_000_000_000L, 1_342_177_280L)
+            val gbText = JpgOptimizeRules.summaryText(gbRep)
+            val gbOk = gbText == "변환 완료 10장 · 건너뜀 0장 · 실패 1장 · 총 절감 1.25 GB (45%)"
+            val progText = JpgOptimizeRules.progressText(3, 10, 1_258_291L)
+            val progOk = progText == "3 / 10장 · 현재 절감 1.2 MB"
+            val ok = boundary && below && bigger && zero && pct && repOk && sumOk && gbOk && progOk
+            results.add(
+                Result(
+                    "🗜 JPG 절감 가드 3% 계약·완료 리포트·진행 문구(v1.8.2)",
+                    ok,
+                    "경계 970,000→${JpgOptimizeRules.shouldSave(orig, 970_000L)}(저장X)·969,999→${JpgOptimizeRules.shouldSave(orig, 969_999L)}(저장O) · " +
+                        "절감률 60%→${JpgOptimizeRules.savingsPercent(orig, 400_000L)}% · '$sumText' · '$gbText' · '$progText'"
+                )
+            )
+        }
+
+        // 57) 🗜 v1.8.2 EXIF 정방향 회전 계산·원본 휴지통 필터·중복 파일명 방지·일괄 후보 필터
+        run {
+            val rotOk = JpgOptimizeRules.exifRotationDegrees(JpgOptimizeRules.EXIF_NORMAL) == 0 &&
+                JpgOptimizeRules.exifRotationDegrees(JpgOptimizeRules.EXIF_ROTATE_90) == 90 &&
+                JpgOptimizeRules.exifRotationDegrees(JpgOptimizeRules.EXIF_ROTATE_180) == 180 &&
+                JpgOptimizeRules.exifRotationDegrees(JpgOptimizeRules.EXIF_ROTATE_270) == 270 &&
+                JpgOptimizeRules.exifRotationDegrees(JpgOptimizeRules.EXIF_TRANSPOSE) == 90 &&
+                JpgOptimizeRules.exifRotationDegrees(JpgOptimizeRules.EXIF_TRANSVERSE) == 270
+            val flipOk = JpgOptimizeRules.exifFlipHorizontal(JpgOptimizeRules.EXIF_FLIP_HORIZONTAL) &&
+                JpgOptimizeRules.exifFlipHorizontal(JpgOptimizeRules.EXIF_TRANSPOSE) &&
+                JpgOptimizeRules.exifFlipHorizontal(JpgOptimizeRules.EXIF_TRANSVERSE) &&
+                !JpgOptimizeRules.exifFlipHorizontal(JpgOptimizeRules.EXIF_ROTATE_90) &&
+                JpgOptimizeRules.exifFlipVertical(JpgOptimizeRules.EXIF_FLIP_VERTICAL) &&
+                JpgOptimizeRules.exifSwapsDimensions(JpgOptimizeRules.EXIF_ROTATE_90) &&
+                JpgOptimizeRules.exifSwapsDimensions(JpgOptimizeRules.EXIF_TRANSPOSE) &&
+                !JpgOptimizeRules.exifSwapsDimensions(JpgOptimizeRules.EXIF_ROTATE_180)
+
+            val items = listOf(
+                JpgItemResult(1L, "ok.jpg", JpgItemStatus.CONVERTED, 4_000_000L, 1_200_000L, "ok_opt.jpg"),
+                JpgItemResult(2L, "same.jpg", JpgItemStatus.CONVERTED, 100L, 100L, "same_opt.jpg"),
+                JpgItemResult(3L, "skip.jpg", JpgItemStatus.SKIPPED, 800_000L),
+                JpgItemResult(4L, "fail.jpg", JpgItemStatus.FAILED, 900_000L),
+                JpgItemResult(5L, "ok2.jpg", JpgItemStatus.CONVERTED, 2_000_000L, 500_000L, "ok2_opt.jpg")
+            )
+            val trashOn = JpgOptimizeRules.trashTargetIds(items, true) == listOf(1L, 5L)
+            val trashOff = JpgOptimizeRules.trashTargetIds(items, false).isEmpty()
+            val name1 = JpgOptimizeRules.outputFileName("IMG_20260101.jpg", emptyList()) == "IMG_20260101_opt.jpg"
+            val name2 = JpgOptimizeRules.outputFileName(
+                "IMG_20260101.jpg",
+                listOf("IMG_20260101_opt.jpg", "IMG_20260101_opt_2.jpg")
+            ) == "IMG_20260101_opt_3.jpg"
+            val name3 = JpgOptimizeRules.outputFileName("img.jpg", listOf("IMG_OPT.JPG")) == "img_opt_2.jpg"
+
+            fun photo(id: Long, name: String, sizeMb: Long, mime: String, bucket: String) = GalleryPhoto(
+                id = id, uri = Uri.parse("content://test/$id"), displayName = name, dateTakenMs = 1_700_000_000_000L,
+                dateModifiedMs = 1_700_000_000_000L, bucketId = bucket, bucketName = bucket,
+                width = 4000, height = 3000, sizeBytes = sizeMb * JpgOptimizeRules.MB, mimeType = mime
+            )
+            val photos = listOf(
+                photo(1L, "big.jpg", 6L, "image/jpeg", "Camera"),
+                photo(2L, "fav.jpg", 4L, "image/jpeg", "Camera"),
+                photo(3L, "shot.png", 2L, "image/png", "Screenshots"),
+                photo(4L, "opt.jpg", 8L, "image/jpeg", JpgOptimizeRules.OPTIMIZED_FOLDER),
+                photo(5L, "heic.heic", 4L, "image/heic", "DCIM"),
+                photo(6L, "epik.jpg", 5L, "image/jpeg", "EPIK")
+            )
+            val fav = setOf(2L)
+            val exc = setOf("EPIK")
+            val b3 = JpgOptimizeRules.batchCandidates(photos, JpgBatchFilter.MB3, fav, true, exc).map { it.id } == listOf(1L, 5L)
+            val b5 = JpgOptimizeRules.batchCandidates(photos, JpgBatchFilter.MB5, fav, true, exc).map { it.id } == listOf(1L)
+            val bPng = JpgOptimizeRules.batchCandidates(photos, JpgBatchFilter.PNG_HEIC, fav, true, exc).map { it.id } == listOf(5L, 3L)
+            val bAll = JpgOptimizeRules.batchCandidates(photos, JpgBatchFilter.ALL, fav, true, exc).map { it.id } == listOf(1L, 5L, 3L)
+            val bAllOpen = JpgOptimizeRules.batchCandidates(photos, JpgBatchFilter.ALL, fav, false, exc).map { it.id } == listOf(1L, 5L, 2L, 3L)
+            val batchOk = b3 && b5 && bPng && bAll && bAllOpen
+            val ok = rotOk && flipOk && trashOn && trashOff && name1 && name2 && name3 && batchOk
+            results.add(
+                Result(
+                    "🗜 JPG EXIF 정방향 회전·원본 휴지통 필터·중복 파일명·일괄 후보 필터(v1.8.2)",
+                    ok,
+                    "회전 6→${JpgOptimizeRules.exifRotationDegrees(JpgOptimizeRules.EXIF_ROTATE_90)}°·8→${JpgOptimizeRules.exifRotationDegrees(JpgOptimizeRules.EXIF_ROTATE_270)}°·" +
+                        "3→${JpgOptimizeRules.exifRotationDegrees(JpgOptimizeRules.EXIF_ROTATE_180)}° · 반전/가로세로교환=$flipOk · " +
+                        "휴지통 대상=${JpgOptimizeRules.trashTargetIds(items, true)}(실패·건너뜀 제외) · 원본유지모드=${JpgOptimizeRules.trashTargetIds(items, false)} · " +
+                        "파일명 '${JpgOptimizeRules.outputFileName("IMG_20260101.jpg", listOf("IMG_20260101_opt.jpg", "IMG_20260101_opt_2.jpg"))}' · " +
+                        "일괄 3MB+=${JpgOptimizeRules.batchCandidates(photos, JpgBatchFilter.MB3, fav, true, exc).map { it.id }}·" +
+                        "5MB+=${JpgOptimizeRules.batchCandidates(photos, JpgBatchFilter.MB5, fav, true, exc).map { it.id }}·" +
+                        "PNG·HEIC=${JpgOptimizeRules.batchCandidates(photos, JpgBatchFilter.PNG_HEIC, fav, true, exc).map { it.id }}·" +
+                        "전체=${JpgOptimizeRules.batchCandidates(photos, JpgBatchFilter.ALL, fav, true, exc).map { it.id }}"
+                )
+            )
+        }
+
         return results
     }
 
