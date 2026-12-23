@@ -17,6 +17,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -102,9 +104,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -113,6 +117,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -137,6 +142,7 @@ import com.bestphoto.cleaner.data.FastScrollMath
 import com.bestphoto.cleaner.data.GalleryPhoto
 import com.bestphoto.cleaner.data.GalleryVideo
 import com.bestphoto.cleaner.data.Growth
+import com.bestphoto.cleaner.data.MissingGridRules
 import com.bestphoto.cleaner.data.GrowthProfile
 import com.bestphoto.cleaner.data.GroupBasis
 import com.bestphoto.cleaner.data.GroupingMode
@@ -1080,9 +1086,10 @@ internal fun HomeTabSwitcher(selected: HomeTab, onSelect: (HomeTab) -> Unit, mod
                                 color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontWeight = if (sel) FontWeight.ExtraBold else FontWeight.SemiBold,
                                 fontSize = 12.sp,
-                                maxLines = 1,
-                                softWrap = false,
+                                // v1.8.1 — 큰 글꼴에서 '📦 빠진 사진'이 '...'로 잘리지 않게 두 줄까지 허용
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
                                 modifier = Modifier.padding(horizontal = 2.dp)
                             )
                         }
@@ -1105,87 +1112,142 @@ private fun CompactTopBar(
     trashCount: Int,
     onOpenTrash: () -> Unit
 ) {
+    // v1.8.1 — 큰 글꼴 배율(1.15배 이상)에서는 제목이 '베스트 ...'로 잘리지 않게
+    // 제목·♻️ 휴지통 / 🧪·새로고침·📷 사진만 두 줄로 나눠 배치한다. 보통 배율은 기존 1줄 유지.
+    val stacked = MissingGridRules.shouldStackTopBar(LocalDensity.current.fontScale)
     Surface(color = MaterialTheme.colorScheme.background) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .heightIn(min = 48.dp)
-                .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                "베스트 사진 정리기",
-                fontWeight = FontWeight.ExtraBold,
-                fontSize = 18.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            // ♻️ v1.5.0 휴지통 복원 버튼 — OS 30일 휴지통에 있는 사진이 있으면 장수를 함께 보여 준다
-            val trashShape = RoundedCornerShape(999.dp)
-            Surface(
-                shape = trashShape,
-                color = if (trashCount > 0) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                border = if (trashCount > 0) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        if (stacked) {
+            Column(
                 modifier = Modifier
-                    .padding(end = 2.dp)
-                    .clip(trashShape)
-                    .clickable(onClick = onOpenTrash)
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 2.dp)
             ) {
-                Text(
-                    if (trashCount > 0) "♻️ $trashCount" else "♻️ 복원",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = if (trashCount > 0) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TopBarTitle(Modifier.weight(1f))
+                    TopBarTrashPill(trashCount, onOpenTrash)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TopBarSelfCheckButton(onSelfCheck)
+                    TopBarRefreshButton(onRefresh)
+                    TopBarPhotoOnlyPill(photoOnly, onTogglePhotoOnly)
+                }
             }
-            Box(
+        } else {
+            Row(
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onSelfCheck),
-                contentAlignment = Alignment.Center
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .heightIn(min = 48.dp)
+                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("🧪", fontSize = 18.sp)
-            }
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onRefresh),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Filled.Refresh,
-                    contentDescription = "갤러리 새로고침",
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-            val pillShape = RoundedCornerShape(999.dp)
-            Surface(
-                shape = pillShape,
-                color = if (photoOnly) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                border = if (photoOnly) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier
-                    .padding(start = 2.dp)
-                    .clip(pillShape)
-                    .clickable(onClick = onTogglePhotoOnly)
-            ) {
-                Text(
-                    if (photoOnly) "📷 사진만 ✓" else "📷 사진만",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = if (photoOnly) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
-                )
+                TopBarTitle(Modifier.weight(1f))
+                TopBarTrashPill(trashCount, onOpenTrash)
+                TopBarSelfCheckButton(onSelfCheck)
+                TopBarRefreshButton(onRefresh)
+                TopBarPhotoOnlyPill(photoOnly, onTogglePhotoOnly)
             }
         }
+    }
+}
+
+@Composable
+private fun TopBarTitle(modifier: Modifier = Modifier) {
+    Text(
+        "베스트 사진 정리기",
+        fontWeight = FontWeight.ExtraBold,
+        fontSize = 18.sp,
+        lineHeight = 22.sp,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier
+    )
+}
+
+/** ♻️ v1.5.0 휴지통 복원 버튼 — OS 30일 휴지통에 있는 사진이 있으면 장수를 함께 보여 준다 */
+@Composable
+private fun TopBarTrashPill(trashCount: Int, onOpenTrash: () -> Unit) {
+    val trashShape = RoundedCornerShape(999.dp)
+    Surface(
+        shape = trashShape,
+        color = if (trashCount > 0) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+        border = if (trashCount > 0) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = Modifier
+            .padding(end = 2.dp)
+            .clip(trashShape)
+            .clickable(onClick = onOpenTrash)
+    ) {
+        Text(
+            if (trashCount > 0) "♻️ $trashCount" else "♻️ 복원",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (trashCount > 0) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
+        )
+    }
+}
+
+@Composable
+private fun TopBarSelfCheckButton(onSelfCheck: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onSelfCheck),
+        contentAlignment = Alignment.Center
+    ) {
+        Text("🧪", fontSize = 18.sp)
+    }
+}
+
+@Composable
+private fun TopBarRefreshButton(onRefresh: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onRefresh),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            Icons.Filled.Refresh,
+            contentDescription = "갤러리 새로고침",
+            modifier = Modifier.size(22.dp)
+        )
+    }
+}
+
+@Composable
+private fun TopBarPhotoOnlyPill(photoOnly: Boolean, onTogglePhotoOnly: () -> Unit) {
+    val pillShape = RoundedCornerShape(999.dp)
+    Surface(
+        shape = pillShape,
+        color = if (photoOnly) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+        border = if (photoOnly) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = Modifier
+            .padding(start = 2.dp)
+            .clip(pillShape)
+            .clickable(onClick = onTogglePhotoOnly)
+    ) {
+        Text(
+            if (photoOnly) "📷 사진만 ✓" else "📷 사진만",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (photoOnly) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+        )
     }
 }
 
@@ -5455,25 +5517,19 @@ private fun FavoritesScreen(
                 }
             }
         } else {
+            // ✅ v1.8.1 — v1.8.0까지 chunked(columns) Row를 그리드 안에 또 넣어 3열×3=9열로 쪼그라들던 문제 수정
+            // (단일 단계: 사진 1장 = 그리드 아이템 1개, 그리드 키 "fr-{id}" 유지 → 패스트 스크롤 날짜 말풍선 그대로)
             gridItems(
-                items = favorites.chunked(columns),
-                key = { row -> "fr-${row.first().id}" }
-            ) { row ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    row.forEach { photo ->
-                        FavoriteTile(
-                            photo = photo,
-                            columns = columns,
-                            onClick = { onOpenPreview(photo.id) },
-                            onToggleFavorite = { viewModel.toggleFavorite(photo.id) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
-                }
+                items = favorites,
+                key = { photo -> "fr-${photo.id}" }
+            ) { photo ->
+                FavoriteTile(
+                    photo = photo,
+                    columns = columns,
+                    onClick = { onOpenPreview(photo.id) },
+                    onToggleFavorite = { viewModel.toggleFavorite(photo.id) },
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
     }
@@ -6906,15 +6962,45 @@ private fun SideBySideTile(
     }
 }
 
+/**
+ * 🔍 전체 화면 확대 사진 — 두 번 탭 확대/원래대로 + v1.8.1 핀치 줌(1x~5x) · 확대 중 한 손가락 드래그 이동.
+ * 1x일 때 한 손가락 좌우 스와이프는 소비하지 않아 HorizontalPager의 이전/다음 넘기기가 그대로 동작한다.
+ */
 @Composable
-private fun ZoomablePhoto(uri: Uri, contentDescription: String?) {
-    var zoomed by remember(uri) { mutableStateOf(false) }
+internal fun ZoomablePhoto(uri: Uri, contentDescription: String?) {
+    var scale by remember(uri) { mutableFloatStateOf(1f) }
+    var offset by remember(uri) { mutableStateOf(Offset.Zero) }
+    var container by remember(uri) { mutableStateOf(IntSize.Zero) }
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .onSizeChanged { container = it }
             .pointerInput(uri) {
-                detectTapGestures(onDoubleTap = { zoomed = !zoomed })
+                detectTapGestures(onDoubleTap = {
+                    if (scale > 1f) { scale = 1f; offset = Offset.Zero } else { scale = 2.5f }
+                })
+            }
+            .pointerInput(uri) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.count { it.pressed }
+                        if (pressed >= 2 || scale > 1f) {
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            scale = (scale * zoomChange).coerceIn(1f, 5f)
+                            offset = if (scale > 1f) {
+                                clampZoomOffset(offset + panChange, scale, container)
+                            } else {
+                                Offset.Zero
+                            }
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                    if (scale <= 1.02f) { scale = 1f; offset = Offset.Zero }
+                }
             },
         contentAlignment = Alignment.Center
     ) {
@@ -6925,12 +7011,21 @@ private fun ZoomablePhoto(uri: Uri, contentDescription: String?) {
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    val s = if (zoomed) 2.5f else 1f
-                    scaleX = s
-                    scaleY = s
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offset.x
+                    translationY = offset.y
                 }
         )
     }
+}
+
+/** 확대된 사진이 검은 여백 밖으로 너무 멀리 밀리지 않게 이동 범위를 묶는다 */
+private fun clampZoomOffset(offset: Offset, scale: Float, container: IntSize): Offset {
+    if (container.width <= 0 || container.height <= 0) return offset
+    val maxX = container.width * (scale - 1f) / 2f
+    val maxY = container.height * (scale - 1f) / 2f
+    return Offset(offset.x.coerceIn(-maxX, maxX), offset.y.coerceIn(-maxY, maxY))
 }
 
 @Composable
@@ -7737,7 +7832,7 @@ internal fun formatBytes(bytes: Long): String {
     return String.format(Locale.US, "%.2f GB", mb / 1024.0)
 }
 
-private fun formatDate(ms: Long): String {
+internal fun formatDate(ms: Long): String {
     if (ms <= 0L) return "날짜 정보 없음"
     return SimpleDateFormat("yyyy.MM.dd HH:mm", Locale.KOREA).format(Date(ms))
 }

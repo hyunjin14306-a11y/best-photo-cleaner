@@ -11,6 +11,7 @@ import com.bestphoto.cleaner.data.Growth
 import com.bestphoto.cleaner.data.GrowthProfile
 import com.bestphoto.cleaner.data.GrowthProfileStore
 import com.bestphoto.cleaner.data.GroupingMode
+import com.bestphoto.cleaner.data.MissingGridRules
 import com.bestphoto.cleaner.data.OnThisDay
 import com.bestphoto.cleaner.data.OutingStrength
 import com.bestphoto.cleaner.data.PersistedSession
@@ -1576,6 +1577,69 @@ object SelfCheck {
                     "💾 SessionStore v5 왕복(수동 정리 큐·동영상 정렬) · v4/v1 하위 호환(v1.8.0)",
                     ok,
                     "v5 왕복(큐 [5,9]·longest·mb200)=$roundOk · v4(필드 없음)→빈 큐·기본 정렬=$oldOk · v1 최소 세션=$v1Ok · 저장 ${encoded.length}바이트"
+                )
+            )
+        }
+
+        // 53) 📦 v1.8.1 빠진 사진 그리드 — 단일 단계 2/3/4열·기본 3열·타일 크기·사진 85% 이상 노출
+        run {
+            val optionsOk = MissingGridRules.COLUMN_OPTIONS == listOf(2, 3, 4) && MissingGridRules.DEFAULT_COLUMNS == 3
+            val normOk = MissingGridRules.normalizeColumns(9) == 3 && MissingGridRules.normalizeColumns(0) == 3 &&
+                MissingGridRules.normalizeColumns(2) == 2 && MissingGridRules.normalizeColumns(4) == 4
+            // v1.8.0처럼 3열 그리드 안에 3장 Row를 또 넣었을 때(9열)와 v1.8.1 단일 단계(3열) 비교
+            val oldNested = MissingGridRules.nestedColumns(3, 3)
+            val newCols = MissingGridRules.normalizeColumns(3)
+            val t2 = MissingGridRules.tileSizeDp(393f, 2)
+            val t3 = MissingGridRules.tileSizeDp(393f, 3)
+            val t4 = MissingGridRules.tileSizeDp(393f, 4)
+            val sizeOk = kotlin.math.abs(t2 - 184f) < 0.01f && kotlin.math.abs(t3 - 121f) < 0.01f &&
+                kotlin.math.abs(t4 - 89.5f) < 0.01f
+            val visible2 = MissingGridRules.photoVisibleRatio(t2, 2)
+            val visible3 = MissingGridRules.photoVisibleRatio(t3, 3)
+            val visible4 = MissingGridRules.photoVisibleRatio(t4, 4)
+            val visOk = MissingGridRules.isPhotoMostlyVisible(t2, 2) &&
+                MissingGridRules.isPhotoMostlyVisible(t3, 3) &&
+                MissingGridRules.isPhotoMostlyVisible(t4, 4) &&
+                visible4 >= MissingGridRules.MIN_PHOTO_VISIBLE_RATIO
+            val fmtOk = MissingGridRules.formatCount(1753) == "1,753" && MissingGridRules.formatCount(52) == "52" &&
+                MissingGridRules.visibleSummary(1753, "5.83 GB") == "보이는 1,753장 · 5.83 GB"
+            val badgeOk = MissingGridRules.CHECK_BADGE_DP in 20f..24f
+            val ok = optionsOk && normOk && oldNested == 9 && newCols == 3 && sizeOk && visOk && fmtOk && badgeOk
+            results.add(
+                Result(
+                    "📦 빠진 사진 그리드: 단일 단계 2/3/4열·기본 3열·타일 크기·사진 85% 이상 노출(v1.8.1)",
+                    ok,
+                    "열 옵션=${MissingGridRules.COLUMN_OPTIONS} 기본=${MissingGridRules.DEFAULT_COLUMNS} · 이중중첩 3×3=${oldNested}열→단일 ${newCols}열 · " +
+                        "타일 393dp: 2열=${fmt(t2)}(보임 ${(visible2 * 100).roundToInt()}%) · 3열=${fmt(t3)}(보임 ${(visible3 * 100).roundToInt()}%) · " +
+                        "4열=${fmt(t4)}(보임 ${(visible4 * 100).roundToInt()}%) · 배지 ${MissingGridRules.CHECK_BADGE_DP.toInt()}dp · " +
+                        "요약 '${MissingGridRules.visibleSummary(1753, "5.83 GB")}'"
+                )
+            )
+        }
+
+        // 54) 📸 v1.8.1 빠진 사진 크게보기 — 시작 페이지·이전/다음 경계·카운터·큰 글꼴 앱바 2줄 기준
+        run {
+            val ids = listOf(10L, 20L, 30L, 40L)
+            val startOk = MissingGridRules.viewerStartIndex(ids, 30L) == 2 &&
+                MissingGridRules.viewerStartIndex(ids, 99L) == 0
+            val navOk = !MissingGridRules.canViewerPrev(0) && MissingGridRules.canViewerPrev(2) &&
+                MissingGridRules.canViewerNext(0, 4) && !MissingGridRules.canViewerNext(3, 4)
+            val counterOk = MissingGridRules.viewerCounter(2, 1753) == "3 / 1,753" &&
+                MissingGridRules.viewerCounter(0, 1) == "1 / 1"
+            val clampOk = MissingGridRules.clampViewerPage(5, 3) == 2 &&
+                MissingGridRules.clampViewerPage(-1, 3) == 0 &&
+                MissingGridRules.clampViewerPage(0, 0) == 0
+            val topOk = !MissingGridRules.shouldStackTopBar(1.0f) &&
+                MissingGridRules.shouldStackTopBar(1.15f) && MissingGridRules.shouldStackTopBar(1.3f)
+            val ok = startOk && navOk && counterOk && clampOk && topOk
+            results.add(
+                Result(
+                    "📸 빠진 사진 크게보기: 시작 페이지·이전/다음·카운터·앱바 2줄 기준(v1.8.1)",
+                    ok,
+                    "시작 30→${MissingGridRules.viewerStartIndex(ids, 30L)}·없음→${MissingGridRules.viewerStartIndex(ids, 99L)} · " +
+                        "이전/다음 경계=$navOk · 카운터 '${MissingGridRules.viewerCounter(2, 1753)}' · " +
+                        "범위보정 5/3→${MissingGridRules.clampViewerPage(5, 3)} · 앱바2줄 1.0→${MissingGridRules.shouldStackTopBar(1.0f)}/" +
+                        "1.15→${MissingGridRules.shouldStackTopBar(1.15f)}/1.3→${MissingGridRules.shouldStackTopBar(1.3f)}"
                 )
             )
         }
