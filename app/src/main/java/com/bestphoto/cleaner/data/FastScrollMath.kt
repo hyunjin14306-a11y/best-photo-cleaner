@@ -11,6 +11,45 @@ import kotlin.math.roundToInt
  * - [isScrollable]: 목록이 한 화면보다 길 때만 손잡이를 보여 준다
  */
 object FastScrollMath {
+    // ── ⚡ v1.8.3 길게 누르기 가드 · 오른쪽 가장자리 히트 영역 ───────────────────
+    //
+    // v1.8.0~v1.8.2 원인: 패스트 스크롤바가 목록 오른쪽 36dp를 덮고 `awaitFirstDown` 직후 바로
+    // `onJump()` + `down.consume()` 을 실행했다. 그래서 그 띠 안에 있던 사진 타일의 '정리'/'✓ 남김'
+    // 버튼(추천 타일 하단, 타임라인 ✓ 토글, 빠진 사진 체크 원)을 누르면 버튼 대신 목록이 그 위치로
+    // 점프해 화면이 움직였다. v1.8.3부터는 ① 가장자리 히트 띠를 14dp로 좁혀 버튼(가장자리에서
+    // 16dp 이상 안쪽)과 겹치지 않게 하고 ② 380ms 길게 눌러야만 활성화한다.
+
+    /** 길게 눌러야 패스트 스크롤이 활성화되는 시간(ms) — 350~400ms 범위 */
+    const val LONG_PRESS_MS = 380L
+
+    /** 패스트 스크롤이 반응하는 오른쪽 가장자리 히트 띠의 폭(dp) — v1.8.0의 36dp에서 축소 */
+    const val EDGE_HIT_DP = 14f
+
+    /** 스크롤 목록에서 누를 수 있는 버튼은 오른쪽 가장자리에서 최소 이만큼 안쪽에 둔다(dp) */
+    const val EDGE_CLEARANCE_DP = 16f
+
+    /** 손잡이의 보이는 폭(dp) — 길게 눌러 활성화되면 굵어져 '지금 움직일 수 있다'를 보여 준다 */
+    const val THUMB_IDLE_DP = 7f
+    const val THUMB_ARMED_DP = 11f
+
+    /** 길게 누르기 판정: 임계 시간 이상 누르고 있고 손가락이 터치 슬롭 안에서만 움직였을 때 */
+    fun isLongPressArmed(elapsedMs: Long, movedPx: Float, touchSlopPx: Float): Boolean =
+        elapsedMs >= LONG_PRESS_MS && movedPx <= touchSlopPx
+
+    /** 오른쪽 가장자리에서 [distanceFromEdgeDp] 떨어진 지점이 패스트 스크롤 히트 띠 안인지 */
+    fun hitsEdgeStrip(distanceFromEdgeDp: Float): Boolean =
+        distanceFromEdgeDp >= 0f && distanceFromEdgeDp < EDGE_HIT_DP
+
+    /** 버튼 오른쪽 끝이 패스트 스크롤 히트 띠와 겹치지 않을 만큼 안쪽에 있는지 */
+    fun isClearOfEdgeStrip(distanceFromEdgeDp: Float): Boolean =
+        distanceFromEdgeDp >= EDGE_CLEARANCE_DP
+
+    /** 활성화 상태에 따른 손잡이 폭(dp) */
+    fun thumbWidthDp(armed: Boolean): Float = if (armed) THUMB_ARMED_DP else THUMB_IDLE_DP
+
+    /** 길게 눌러 활성화됐을 때 말풍선 위에 띄우는 안내 문구 */
+    fun armedHint(): String = "길게 누르기 활성화 — 위아래로 끌어 이동"
+
     /** 트랙 위아래 여백(px)을 뺀 구간에서 y 위치에 해당하는 항목 인덱스 (0..total-1) */
     fun indexAt(y: Float, trackTopPx: Float, trackHeightPx: Float, total: Int): Int {
         if (total <= 1 || trackHeightPx <= 0f) return 0

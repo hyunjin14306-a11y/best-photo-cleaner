@@ -116,3 +116,88 @@ object MissingPhotos {
                 .thenByDescending { it.photo.id }
         )
 }
+
+/**
+ * 🗑 v1.8.3 '빠진 사진 바로 정리' 규칙 (순수 Kotlin · 자가 점검 가능).
+ *
+ * v1.8.0~v1.8.2에는 빠진 사진을 정리하려면 `📌 정리 대상에 포함`(수동 정리 큐)에 담은 뒤
+ * `🧐 정리 포함 N장 검토`로 한 번 더 들어가야 했고, 🚫 제외 폴더 사진은 선택 단계에서 아예 빠져
+ * 바로 정리할 수 없었다. v1.8.3부터는 📦 빠진 사진 탭의 사진 아래 `🗑 정리` / `🙆 남김` 버튼,
+ * 전체 화면 뷰어의 `🗑 이 사진 정리`, 다중 선택 바에서 큐를 거치지 않고 바로 최종 검토 → OS 30일 휴지통으로 간다.
+ *
+ * 안전장치(그대로 유지):
+ *  - ⭐ 즐겨찾기는 무슨 일이 있어도 직접 정리 대상에서 빠진다.
+ *  - 실제 휴지통 이동은 항상 `🧐 삭제 전 최종 검토` 시트 → OS `MediaStore.createTrashRequest(..., true)` 확인창을 거친다.
+ *  - 🚫 제외 폴더 사진이라도 '빠진 사진' 탭에서 사용자가 직접 고른 경우엔 정리할 수 있지만,
+ *    **폴더 제외 설정(`excludedBuckets`) 자체는 자동으로 풀지 않는다** — 그 사진만 휴지통으로 가고 설정은 유지된다.
+ */
+object MissingDirectRules {
+    /** 바로 정리 가능 여부 — ⭐ 즐겨찾기만 보호한다(나머지는 사용자가 직접 고른 사진이면 즉시 정리 가능) */
+    fun canDirectDelete(photoId: Long, favoriteIds: Set<Long>): Boolean = photoId !in favoriteIds
+
+    /**
+     * 직접 정리(최종 검토 → OS 30일 휴지통) 대상.
+     * - 지금 갤러리에 있는 사진만, ⭐ 즐겨찾기는 제외
+     * - 🚫 제외 폴더 사진도 포함한다(빠진 사진 탭에서 사용자가 직접 골랐으므로) — 대신 폴더 제외 설정은 건드리지 않는다
+     */
+    fun deleteTargets(
+        ids: Collection<Long>,
+        allPhotos: List<GalleryPhoto>,
+        favoriteIds: Set<Long>
+    ): List<GalleryPhoto> {
+        val byId = allPhotos.associateBy { it.id }
+        return ids.distinct().mapNotNull { byId[it] }.filter { canDirectDelete(it.id, favoriteIds) }
+    }
+
+    /** 정리 대상 중 🚫 제외 폴더로 설정된 폴더 사진 수 (안내 문구용) */
+    fun excludedFolderCount(targets: List<GalleryPhoto>, excludedBuckets: Set<String>): Int =
+        targets.count { it.bucketName in excludedBuckets }
+
+    /** 제외 폴더 사진이 섞여 있을 때의 안내 — 직접 정리해도 폴더 제외 설정은 그대로 유지된다 */
+    fun excludedNotice(count: Int): String? =
+        if (count <= 0) null
+        else "🚫 제외 폴더 사진 ${count}장이 포함돼 있어요. 지금 고른 사진만 30일 휴지통으로 옮기고, 폴더 제외 설정은 그대로 유지돼요."
+
+    /** 직접 정리가 끝난 뒤에도 제외 폴더 설정은 바뀌지 않는다 */
+    fun excludedBucketsAfterDirectDelete(before: Set<String>): Set<String> = before
+
+    /** 상태 3종(남김·수동 정리 큐·선택) */
+    data class DirectState(
+        val keptIds: Set<Long>,
+        val queueIds: Set<Long>,
+        val selectedIds: Set<Long>
+    )
+
+    /** 🙆 남김 처리 결과: 선택·수동 큐에서 빼고 keptIds에 넣는다 */
+    fun applyKeep(
+        keptIds: Set<Long>,
+        queueIds: Set<Long>,
+        selectedIds: Set<Long>,
+        ids: Collection<Long>
+    ): DirectState {
+        val set = ids.toSet()
+        return DirectState(keptIds + set, queueIds - set, selectedIds - set)
+    }
+
+    /** 🗑 직접 정리 성공 후 상태: 선택·수동 큐·keptIds에서 지운다 */
+    fun applyDelete(
+        keptIds: Set<Long>,
+        queueIds: Set<Long>,
+        selectedIds: Set<Long>,
+        deletedIds: Collection<Long>
+    ): DirectState {
+        val set = deletedIds.toSet()
+        return DirectState(keptIds - set, queueIds - set, selectedIds - set)
+    }
+
+    /**
+     * 정리(regroup) 뒤에도 갤러리에 남아 있는 사진의 '남김'(keptIds)은 유지한다.
+     * (v1.8.0~v1.8.2는 그룹에 속한 사진만 keptIds를 남겨, 빠진 사진·제외 폴더에서 누른 '남김'이 regroup 때 사라졌다)
+     */
+    fun preservedKeptIds(keptIds: Set<Long>, stillExistingIds: Set<Long>, favoriteIds: Set<Long>): Set<Long> {
+        val out = HashSet<Long>()
+        for (id in keptIds) if (id in stillExistingIds) out.add(id)
+        for (id in favoriteIds) if (id in stillExistingIds) out.add(id)
+        return out
+    }
+}

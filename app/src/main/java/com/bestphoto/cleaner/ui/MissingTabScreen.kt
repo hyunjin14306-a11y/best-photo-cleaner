@@ -15,8 +15,10 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -67,6 +69,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import com.bestphoto.cleaner.analysis.MissingDirectRules
 import com.bestphoto.cleaner.analysis.MissingItem
 import com.bestphoto.cleaner.analysis.MissingPhotos
 import com.bestphoto.cleaner.analysis.MissingReason
@@ -162,12 +165,25 @@ internal fun MissingTabScreen(
         else viewModel.selectMissingMany(shown.filter { it.photo.id !in state.favoriteIds }.map { it.photo.id })
     }
 
+    /** 🗑 v1.8.3 바로 정리 — 수동 정리 큐('정리 대상에 포함')를 거치지 않고 최종 검토 시트로 바로 넘긴다.
+     *  ⭐ 즐겨찾기는 제외 · 🚫 제외 폴더 사진도 사용자가 직접 골랐으면 포함(폴더 제외 설정은 그대로) */
+    fun openDirectDelete(photos: List<GalleryPhoto>) {
+        val targets = MissingDirectRules.deleteTargets(photos.map { it.id }, state.allPhotos, state.favoriteIds)
+        if (targets.isEmpty()) {
+            viewModel.setMessage("⭐ 즐겨찾기 사진은 보호 중이라 바로 정리할 수 없어요. 별을 해제하면 정리할 수 있어요.")
+            return
+        }
+        // 최종 검토 시트에 '✓ 삭제'로 보이도록 선택 집합에 넣고 연다 (시트에서 탭하면 ✕ 남김으로 바뀜)
+        viewModel.selectMissingMany(targets.map { it.id })
+        onOpenReview(targets)
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         LazyVerticalGrid(
             columns = GridCells.Fixed(MissingGridRules.normalizeColumns(columns)),
             state = gridState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 2.dp, bottom = 28.dp),
+            contentPadding = PaddingValues(start = 10.dp, end = MissingGridRules.GRID_END_PADDING_DP.dp, top = 2.dp, bottom = 28.dp),
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
@@ -196,7 +212,8 @@ internal fun MissingTabScreen(
                         )
                         Text(
                             "비슷한 사진이 없거나(단독) · 4장 미만 세션 · 🚫 제외 폴더 · 🔓 그룹 풀기로 추천 대상에서 빠진 사진이에요. " +
-                                "사진을 탭하면 크게 보고, 우상단 ✓(또는 길게 누르기)로 골라요. 고른 사진만 30일 휴지통으로 정리해요. ⭐ 즐겨찾기는 보호돼요.",
+                                "사진 아래 '🗑 정리'를 누르면 바로 최종 검토 → 30일 휴지통, '🙆 남김'은 보관이에요. " +
+                                "사진을 탭하면 크게 보고, 우상단 ✓(또는 길게 누르기)로 여러 장을 고를 수도 있어요. ⭐ 즐겨찾기는 보호돼요.",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             lineHeight = 16.sp
@@ -408,9 +425,12 @@ internal fun MissingTabScreen(
                     item = item,
                     selected = item.photo.id in state.missingSelectedIds,
                     favorite = item.photo.id in state.favoriteIds,
+                    kept = item.photo.id in state.keptIds,
                     columns = MissingGridRules.normalizeColumns(columns),
                     onClick = { viewerPhotoId = item.photo.id },
                     onToggleSelect = { viewModel.toggleMissingSelection(item.photo.id) },
+                    onDelete = { openDirectDelete(listOf(item.photo)) },
+                    onKeep = { viewModel.keepMissingMany(listOf(item.photo.id)) },
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -434,11 +454,13 @@ internal fun MissingTabScreen(
             startPhotoId = viewerId,
             excludedBuckets = state.excludedBuckets,
             favoriteIds = state.favoriteIds,
+            keptIds = state.keptIds,
             includedIds = state.missingIncludedIds,
             onInclude = { id -> viewModel.includeMissing(listOf(id)) },
             onExcludeIncluded = { id -> viewModel.excludeMissingIncluded(listOf(id)) },
             onFavorite = { id -> viewModel.favoriteMissingMany(listOf(id)) },
             onKeep = { id -> viewModel.keepMissingMany(listOf(id)) },
+            onDelete = { photo -> openDirectDelete(listOf(photo)) },
             onUnexcludeBucket = { bucket -> viewModel.setExcludedBuckets(state.excludedBuckets - bucket) },
             onOptimize = { id -> viewModel.openJpgOptimizer(listOf(id), "📦 빠진 사진 크게 보기") },
             onDismiss = { viewerPhotoId = null }
@@ -450,6 +472,11 @@ internal fun MissingTabScreen(
  * 빠진 사진 타일 — 정사각형 썸네일(라운드 9dp).
  * 사진 위에는 ① 우상단 24dp 체크 원(터치 영역 34dp) ② 하단 얇은 캡션(사유 아이콘 + 용량)만 둔다.
  * 글자 크기는 dp 고정(toSp)이라 큰 글꼴 배율에서도 배지가 커지지 않아 사진 대부분이 깨끗하게 보인다.
+ *
+ * 🗑🙆 v1.8.3: 사진 정사각형 **아래**에 32dp 버튼 줄(`🗑 정리` / `🙆 남김`)을 붙였다.
+ *  - 사진 위에 겹치지 않아 v1.8.1의 '사진 85% 이상 깨끗하게' 규칙은 그대로다.
+ *  - `🗑 정리` = 수동 정리 큐를 거치지 않고 최종 검토 시트 → OS 30일 휴지통 (⭐ 즐겨찾기는 `⭐ 보호`로 막힘)
+ *  - `🙆 남김` = 보관(keptIds) — 누르면 `✓ 남김`으로 바뀌고 캡션에도 `🙆`가 붙는다.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -457,9 +484,12 @@ private fun MissingPhotoTile(
     item: MissingItem,
     selected: Boolean,
     favorite: Boolean,
+    kept: Boolean,
     columns: Int,
     onClick: () -> Unit,
     onToggleSelect: () -> Unit,
+    onDelete: () -> Unit,
+    onKeep: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val photo = item.photo
@@ -473,79 +503,137 @@ private fun MissingPhotoTile(
         }.toSp()
     }
     val checkSp = with(density) { 12.dp.toSp() }
-    Box(
-        modifier = modifier
-            .aspectRatio(1f)
-            .clip(shape)
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .then(if (selected) Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, shape) else Modifier)
-            .combinedClickable(onClick = onClick, onLongClick = onToggleSelect)
-    ) {
-        AsyncImage(
-            model = photo.uri,
-            contentDescription = photo.displayName,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize()
-        )
-        if (selected) {
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f))
-            )
-        }
-        // 하단 얇은 캡션: 📌(포함) · 사유 아이콘 · 용량 — 예: "🖼 3.2 MB"
-        Surface(
-            shape = RoundedCornerShape(6.dp),
-            color = Color.Black.copy(alpha = 0.55f),
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(4.dp)
-        ) {
-            Text(
-                buildString {
-                    if (item.included) append("📌 ")
-                    append(item.reason.icon)
-                    append(' ')
-                    append(formatBytes(photo.sizeBytes))
-                },
-                fontSize = captionSp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-            )
-        }
-        // 우상단 체크 원 (24dp) — 터치 영역은 34dp로 넓게 잡고, 길게 누르기로도 토글된다
+    val actionSp = with(density) { MissingGridRules.ACTION_TEXT_DP.dp.toSp() }
+    Column(modifier = modifier) {
         Box(
             modifier = Modifier
-                .align(Alignment.TopEnd)
-                .size(34.dp)
-                .clip(CircleShape)
-                .clickable(onClick = onToggleSelect),
-            contentAlignment = Alignment.Center
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .then(if (selected) Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, shape) else Modifier)
+                .combinedClickable(onClick = onClick, onLongClick = onToggleSelect)
+        ) {
+            AsyncImage(
+                model = photo.uri,
+                contentDescription = photo.displayName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (selected) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f))
+                )
+            }
+            // 하단 얇은 캡션: 📌(포함) · 🙆(남김) · 사유 아이콘 · 용량 — 예: "📌 🙆 🖼 3.2 MB"
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = Color.Black.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(4.dp)
+            ) {
+                Text(
+                    buildString {
+                        if (item.included) append("📌 ")
+                        if (kept) append("🙆 ")
+                        append(item.reason.icon)
+                        append(' ')
+                        append(formatBytes(photo.sizeBytes))
+                    },
+                    fontSize = captionSp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                )
+            }
+            // 우상단 체크 원 (24dp) — 터치 영역은 34dp로 넓게 잡고, 길게 누르기로도 토글된다
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onToggleSelect),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(MissingGridRules.CHECK_BADGE_DP.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (selected) MaterialTheme.colorScheme.primary
+                            else Color.Black.copy(alpha = 0.35f)
+                        )
+                        .then(
+                            if (selected) Modifier
+                            else Modifier.border(1.5.dp, Color.White.copy(alpha = 0.95f), CircleShape)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        if (selected) "✓" else if (favorite) "⭐" else "",
+                        fontSize = checkSp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (selected) MaterialTheme.colorScheme.onPrimary else Color.White,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(MissingGridRules.ACTION_ROW_GAP_DP.dp))
+        // 🗑🙆 v1.8.3 사진 아래 '바로 정리 / 남김' 버튼 줄 — dp 고정 글자라 큰 글꼴 배율에서도 넘치지 않는다
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(MissingGridRules.ACTION_ROW_HEIGHT_DP.dp),
+            horizontalArrangement = Arrangement.spacedBy(MissingGridRules.ACTION_BUTTON_GAP_DP.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(MissingGridRules.CHECK_BADGE_DP.dp)
-                    .clip(CircleShape)
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(9.dp))
                     .background(
-                        if (selected) MaterialTheme.colorScheme.primary
-                        else Color.Black.copy(alpha = 0.35f)
+                        if (favorite) MaterialTheme.colorScheme.surfaceVariant
+                        else MaterialTheme.colorScheme.errorContainer
                     )
-                    .then(
-                        if (selected) Modifier
-                        else Modifier.border(1.5.dp, Color.White.copy(alpha = 0.95f), CircleShape)
-                    ),
+                    .then(if (favorite) Modifier else Modifier.clickable(onClick = onDelete)),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    if (selected) "✓" else if (favorite) "⭐" else "",
-                    fontSize = checkSp,
+                    MissingGridRules.actionDeleteLabel(columns, favorite),
+                    fontSize = actionSp,
                     fontWeight = FontWeight.ExtraBold,
-                    color = if (selected) MaterialTheme.colorScheme.onPrimary else Color.White,
-                    maxLines = 1
+                    color = if (favorite) MaterialTheme.colorScheme.onSurfaceVariant
+                    else MaterialTheme.colorScheme.onErrorContainer,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(
+                        if (kept) MaterialTheme.colorScheme.tertiaryContainer
+                        else MaterialTheme.colorScheme.secondaryContainer
+                    )
+                    .clickable(onClick = onKeep),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    MissingGridRules.actionKeepLabel(columns, kept),
+                    fontSize = actionSp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (kept) MaterialTheme.colorScheme.onTertiaryContainer
+                    else MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
@@ -561,8 +649,10 @@ private fun missingReasonNote(r: MissingReason): String = when (r) {
 
 /**
  * 📸 v1.8.1 빠진 사진 전체 화면 뷰어 — 좌우 스와이프(이전/다음) · 두 번 탭·핀치 줌 ·
- * 파일명·촬영일·폴더·용량·빠진 사유 표시 · 하단에 정리 대상 포함/빼기 · ⭐ 즐겨찾기 · 🙆 보관 ·
- * 🚫 제외 폴더 해제 · ◀ 이전 / 다음 ▶ 버튼.
+ * 파일명·촬영일·폴더·용량·빠진 사유 표시 · 하단에 🗑 이 사진 정리(최종 검토 → 30일 휴지통) · 📌 정리 대상 포함/빼기 ·
+ * ⭐ 즐겨찾기 · 🙆 보관(남김) · 🗜 JPG 최적화 · 🚫 제외 폴더 해제 · ◀ 이전 / 다음 ▶ 버튼.
+ *
+ * 🗑 v1.8.3: '정리 대상에 포함'(수동 큐)을 거치지 않고 바로 `🗑 이 사진 정리`로 정리할 수 있다.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -571,11 +661,13 @@ private fun MissingPhotoViewer(
     startPhotoId: Long,
     excludedBuckets: Set<String>,
     favoriteIds: Set<Long>,
+    keptIds: Set<Long>,
     includedIds: Set<Long>,
     onInclude: (Long) -> Unit,
     onExcludeIncluded: (Long) -> Unit,
     onFavorite: (Long) -> Unit,
     onKeep: (Long) -> Unit,
+    onDelete: (GalleryPhoto) -> Unit,
     onUnexcludeBucket: (String) -> Unit,
     onOptimize: (Long) -> Unit = {},
     onDismiss: () -> Unit
@@ -610,6 +702,7 @@ private fun MissingPhotoViewer(
                 val current = items.getOrNull(pagerState.currentPage) ?: items.first()
                 val photo = current.photo
                 val favorite = photo.id in favoriteIds
+                val kept = photo.id in keptIds
                 val included = photo.id in includedIds
                 val excludedFolder = current.reason == MissingReason.EXCLUDED_FOLDER || photo.bucketName in excludedBuckets
 
@@ -689,6 +782,7 @@ private fun MissingPhotoViewer(
                                 append(" — ")
                                 append(missingReasonNote(current.reason))
                                 if (included) append(" · 📌 정리 대상에 포함됨")
+                                if (kept) append(" · 🙆 남김(보관)")
                                 if (favorite) append(" · ⭐ 즐겨찾기 보호 중")
                             },
                             fontSize = 12.sp,
@@ -728,6 +822,26 @@ private fun MissingPhotoViewer(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        // 🗑 v1.8.3 바로 정리 — 수동 정리 큐를 거치지 않고 최종 검토 → OS 30일 휴지통 (⭐ 즐겨찾기는 보호 중이라 버튼을 띄우지 않는다)
+                        if (!favorite) {
+                            Button(
+                                onClick = { onDelete(photo) },
+                                modifier = Modifier.heightIn(min = 46.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError
+                                )
+                            ) {
+                                Text(
+                                    "🗑 이 사진 정리",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
                         if (included) {
                             OutlinedButton(
                                 onClick = { onExcludeIncluded(photo.id) },
@@ -817,7 +931,8 @@ private fun MissingPhotoViewer(
                     }
                     if (excludedFolder) {
                         Text(
-                            "🚫 제외 폴더로 설정된 사진이에요. '제외 해제'를 누르면 다시 정리 대상에 포함할 수 있어요.",
+                            "🚫 제외 폴더로 설정된 사진이에요. '🗑 이 사진 정리'를 누르면 이 사진만 바로 30일 휴지통으로 옮겨요(폴더 제외 설정은 그대로 유지). " +
+                                "'🔓 제외 해제'를 누르면 폴더 전체를 다시 정리 대상에 넣을 수 있어요.",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             lineHeight = 15.sp
@@ -829,7 +944,7 @@ private fun MissingPhotoViewer(
     }
 }
 
-/** 📦 빠진 사진 다중 선택 바 — ⭐ 즐겨찾기 · 🙆 보관 · 📌 정리 대상에 포함 · 🧐 최종 검토 */
+/** 📦 빠진 사진 다중 선택 바 — ⭐ 즐겨찾기 · 🙆 보관 · 📌 정리 대상에 포함(수동 큐) · 🗑 선택한 사진 바로 정리(최종 검토) */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MissingSelectionBar(
@@ -839,7 +954,8 @@ internal fun MissingSelectionBar(
     onKeep: () -> Unit,
     onInclude: () -> Unit,
     onDelete: () -> Unit,
-    onOptimize: () -> Unit = {}
+    onOptimize: () -> Unit = {},
+    excludedFolderCount: Int = 0
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -852,6 +968,16 @@ internal fun MissingSelectionBar(
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            // 🚫 제외 폴더 사진이 선택에 섮여 있으면 폴더 설정은 그대로 둔다는 것을 미리 알린다 (v1.8.3)
+            MissingDirectRules.excludedNotice(excludedFolderCount)?.let { notice ->
+                Text(
+                    notice,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    lineHeight = 16.sp
+                )
+            }
             // v1.8.1 — 큰 글꼴에서 버튼 문구가 '...'로 잘리지 않게 FlowRow로 줄바꿈
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -930,7 +1056,7 @@ internal fun MissingSelectionBar(
                 )
             ) {
                 Text(
-                    "🧐 선택한 ${count}장 최종 검토 · ${formatBytes(bytes)}",
+                    "🗑 선택한 ${count}장 정리 · ${formatBytes(bytes)}",
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
                     maxLines = 2,

@@ -130,6 +130,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.bestphoto.cleaner.analysis.MemoryRecommendation
+import com.bestphoto.cleaner.analysis.MissingDirectRules
 import com.bestphoto.cleaner.analysis.PhotoScoring
 import com.bestphoto.cleaner.analysis.StorageCleanup
 import com.bestphoto.cleaner.analysis.TasteLearner
@@ -515,12 +516,17 @@ private fun HomeScreen(
         timelineSelectedPhotos.sumOf { it.sizeBytes }
     }
     // 📦 v1.8.0 빠진 사진 선택 · 🎬 동영상 선택 (아래 선택 바에 표시)
-    val missingSelectedPhotos = remember(state.allPhotos, state.missingSelectedIds, state.favoriteIds, state.excludedBuckets) {
+    // v1.8.3 — 빠진 사진 탭에 보이는 🚫 제외 폴더 사진도 직접 고르면 그 자리에서 바로 정리할 수 있으므로 선택 집합에 포함한다
+    // (⭐ 즐겨찾기만 보호 · 폴더 제외 설정(excludedBuckets)은 그대로 유지)
+    val missingSelectedPhotos = remember(state.allPhotos, state.missingSelectedIds, state.favoriteIds) {
         state.allPhotos.filter {
-            it.id in state.missingSelectedIds && it.id !in state.favoriteIds && it.bucketName !in state.excludedBuckets
+            it.id in state.missingSelectedIds && it.id !in state.favoriteIds
         }
     }
     val missingSelectedBytes = remember(missingSelectedPhotos) { missingSelectedPhotos.sumOf { it.sizeBytes } }
+    val missingSelectedExcludedCount = remember(missingSelectedPhotos, state.excludedBuckets) {
+        MissingDirectRules.excludedFolderCount(missingSelectedPhotos, state.excludedBuckets)
+    }
     val videoSelectedNow = remember(state.allVideos, state.videoSelectedIds, state.excludedBuckets) {
         state.allVideos.filter { it.id in state.videoSelectedIds && it.bucketName !in state.excludedBuckets }
     }
@@ -705,7 +711,8 @@ private fun HomeScreen(
                                     missingSelectedPhotos.map { it.id },
                                     "📦 빠진 사진 선택 ${missingSelectedPhotos.size}장"
                                 )
-                            }
+                            },
+                            excludedFolderCount = missingSelectedExcludedCount
                         )
                     }
                 }
@@ -916,10 +923,15 @@ private fun HomeScreen(
             reviewVideos.map { ReviewItem(it.id, it.uri, it.displayName, it.sizeBytes, true) }
     }
     if (originNow != null && reviewItems.isNotEmpty()) {
+        // v1.8.3 — 빠진 사진 직접 정리에 🚫 제외 폴더 사진이 섮여 있으면 최종 검토 시트에도 안내를 띄운다
+        val reviewExcludedCount = if (originNow == PhotoCleanerViewModel.DeleteOrigin.MISSING) {
+            MissingDirectRules.excludedFolderCount(reviewPhotos, state.excludedBuckets)
+        } else 0
         DeleteReviewDialog(
             origin = originNow,
             items = reviewItems,
             keptIds = state.keptIds,
+            extraNotice = MissingDirectRules.excludedNotice(reviewExcludedCount),
             favoriteIds = if (originNow == PhotoCleanerViewModel.DeleteOrigin.VIDEO) emptySet() else state.favoriteIds,
             timelineSelectedIds = when (originNow) {
                 PhotoCleanerViewModel.DeleteOrigin.MISSING -> state.missingSelectedIds
@@ -2041,7 +2053,8 @@ private fun DeleteReviewDialog(
     timelineSelectedIds: Set<Long>,
     onTogglePhoto: (Long) -> Unit,
     onConfirm: (List<Long>) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    extraNotice: String? = null
 ) {
     val isVideo = origin == PhotoCleanerViewModel.DeleteOrigin.VIDEO
     val unit = if (isVideo) "개" else "장"
@@ -2087,6 +2100,22 @@ private fun DeleteReviewDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 17.sp
                 )
+                if (extraNotice != null) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            extraNotice,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        )
+                    }
+                }
                 Text(
                     "삭제 예정 ${remaining.size}$unit · ${formatBytes(remainingBytes)}" +
                         if (removedCount > 0) "  ·  제외(남김) ${removedCount}$unit" else "",
@@ -2600,7 +2629,7 @@ private fun MemoryTabContent(
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 28.dp),
+        contentPadding = PaddingValues(start = 12.dp, end = maxOf(12.dp, FastScrollMath.EDGE_CLEARANCE_DP.dp), top = 2.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // 📷 사진만 보기: 탭·대시보드·달력·요약·도구를 모두 접어 사진만 화면 가득 보여 준다
@@ -4672,8 +4701,8 @@ private fun TimelineScreen(
             .pointerInput(built, photos) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    // ⚡ v1.8.0 패스트 스크롤바 영역(오른쪽 40dp)에서 시작한 손가락은 선택 드래그로 보지 않는다
-                    if (down.position.x >= size.width - 40.dp.toPx()) return@awaitEachGesture
+                    // ⚡ v1.8.3 패스트 스크롤 히트 띠(오른쪽 가장자리 14dp)에서 시작한 손가락은 선택 드래그로 보지 않는다
+                    if (size.width - down.position.x < FastScrollMath.EDGE_HIT_DP.dp.toPx()) return@awaitEachGesture
                     // 길게 누르기(약 0.5초) 판정 — 그 전에 움직이거나 손을 떼면 일반 탭/스크롤로 넘긴다
                     val held = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
                         var still = true
@@ -4709,7 +4738,7 @@ private fun TimelineScreen(
             columns = GridCells.Fixed(columns),
             state = gridState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = hPad, end = hPad, top = 2.dp, bottom = 24.dp),
+            contentPadding = PaddingValues(start = hPad, end = maxOf(hPad, FastScrollMath.EDGE_CLEARANCE_DP.dp), top = 2.dp, bottom = 24.dp),
             horizontalArrangement = Arrangement.spacedBy(if (columns >= 3) 5.dp else 8.dp),
             verticalArrangement = Arrangement.spacedBy(gap)
         ) {
@@ -5340,7 +5369,7 @@ private fun CalendarTabScreen(
         columns = GridCells.Fixed(columns),
         state = gridState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = hPad, end = hPad, top = 2.dp, bottom = 24.dp),
+        contentPadding = PaddingValues(start = hPad, end = maxOf(hPad, FastScrollMath.EDGE_CLEARANCE_DP.dp), top = 2.dp, bottom = 24.dp),
         horizontalArrangement = Arrangement.spacedBy(if (columns >= 3) 5.dp else 8.dp),
         verticalArrangement = Arrangement.spacedBy(gap)
     ) {
@@ -5540,7 +5569,7 @@ private fun FavoritesScreen(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = if (columns == 1) 14.dp else if (columns == 2) 10.dp else 6.dp,
-            end = if (columns == 1) 14.dp else if (columns == 2) 10.dp else 6.dp,
+            end = maxOf(if (columns == 1) 14.dp else if (columns == 2) 10.dp else 6.dp, FastScrollMath.EDGE_CLEARANCE_DP.dp),
             top = 4.dp,
             bottom = 24.dp
         ),

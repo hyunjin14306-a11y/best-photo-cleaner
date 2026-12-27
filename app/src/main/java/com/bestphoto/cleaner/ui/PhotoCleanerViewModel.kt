@@ -20,6 +20,7 @@ import com.bestphoto.cleaner.analysis.JpgOptimizeRules
 import com.bestphoto.cleaner.analysis.JpgOptimizer
 import com.bestphoto.cleaner.analysis.JpgPreset
 import com.bestphoto.cleaner.analysis.MemoryRecommendation
+import com.bestphoto.cleaner.analysis.MissingDirectRules
 import com.bestphoto.cleaner.analysis.MissingPhotos
 import com.bestphoto.cleaner.analysis.OutingPicker
 import com.bestphoto.cleaner.analysis.OutingSessions
@@ -1187,7 +1188,13 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                         //  다시 정리 대상이 될 수 있었다. 세션의 keptIds 중 새 그룹에 남아 있는 것만 보존한다.)
                         val kept = when {
                             restored != null -> restored + favKept
-                            keptCustomized -> cur.keptIds.filterTo(HashSet()) { it in groupIds } + favKept
+                            // v1.8.3 — 그룹에 속한 사진뿐 아니라 갤러리에 남아 있는 사진(빠진 사진·제외 폴더 포함)의
+                            // '남김'도 유지한다. 이전에는 regroup 때 빠진 사진의 '남김'이 사라졌다.
+                            keptCustomized -> MissingDirectRules.preservedKeptIds(
+                                cur.keptIds,
+                                cur.allPhotos.mapTo(HashSet()) { it.id },
+                                cur.favoriteIds
+                            )
                             else -> comp.keptIds + favKept
                         }
                         cur.copy(
@@ -1500,15 +1507,21 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    /** 빠진 사진 일괄 보관(남김) */
+    /** 빠진 사진 일괄 보관(남김) — 선택·수동 큐에서 빼고 keptIds에 넣는다 */
     fun keepMissingMany(ids: Collection<Long>) {
         if (ids.isEmpty()) return
         val set = ids.toSet()
         _state.update { cur ->
+            val next = MissingDirectRules.applyKeep(
+                keptIds = cur.keptIds,
+                queueIds = cur.missingIncludedIds,
+                selectedIds = cur.missingSelectedIds,
+                ids = set
+            )
             cur.copy(
-                missingSelectedIds = cur.missingSelectedIds - set,
-                keptIds = cur.keptIds + set,
-                missingIncludedIds = cur.missingIncludedIds - set
+                missingSelectedIds = next.selectedIds,
+                keptIds = next.keptIds,
+                missingIncludedIds = next.queueIds
             )
         }
         keptCustomized = true
@@ -1643,11 +1656,16 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val remaining = ids.toList().filter {
             it !in st.favoriteIds && (origin != DeleteOrigin.MEMORY || it !in st.keptIds)
         }
+        // v1.8.3 — 📦 빠진 사진 탭에서 직접 고른 정리(MISSING)는 🚫 제외 폴더 사진도 바로 휴지통으로 옮긴다.
+        // (사용자가 빠진 사진 목록에서 그 사진을 직접 확인하고 '정리'를 눌렀기 때문 · 폴더 제외 설정 자체는 그대로 유지)
         val targets = remaining.mapNotNull { byId[it] }
-            .filter { it.bucketName !in st.excludedBuckets }
+            .filter { origin == DeleteOrigin.MISSING || it.bucketName !in st.excludedBuckets }
             .distinctBy { it.id }
         if (targets.isEmpty()) {
-            setMessage("지울 사진이 없습니다.")
+            setMessage(
+                if (remaining.isNotEmpty()) "🚫 제외 폴더 사진은 이 화면에서 정리 대상에 포함되지 않아요. '📦 빠진 사진' 탭에서 직접 고르면 바로 정리할 수 있어요."
+                else "지울 사진이 없습니다."
+            )
             return
         }
         deleteIsVideo = false

@@ -21,6 +21,8 @@ object MissingGridRules {
     /** 그리드 좌우 여백·타일 간격(홈 화면 기준) */
     const val GRID_H_PADDING_DP = 10f
     const val GRID_GAP_DP = 5f
+    /** v1.8.3 — 오른쪽 끝 여백(dp): 패스트 스크롤 히트 띠(14dp) 안에 버튼·체크 원이 걸리지 않도록 16dp */
+    const val GRID_END_PADDING_DP = 16f
 
     /** 우상단 체크 배지 원의 지름(20~24dp 범위) — 터치 영역은 34dp이지만 보이는 원은 24dp */
     const val CHECK_BADGE_DP = 24f
@@ -49,6 +51,13 @@ object MissingGridRules {
         2 -> 62f
         3 -> 56f
         else -> 52f
+    }
+
+    /** v1.8.3 — 오른쪽 끝 여백(16dp, 패스트 스크롤 회피)을 포함한 실제 타일 폭(dp) */
+    fun tileWidthDp(screenWidthDp: Float, columns: Int): Float {
+        val c = normalizeColumns(columns)
+        return ((screenWidthDp - GRID_H_PADDING_DP - GRID_END_PADDING_DP - GRID_GAP_DP * (c - 1)) / c)
+            .coerceAtLeast(0f)
     }
 
     /** 체크 배지(원) + 하단 캡션이 타일에서 덮는 면적 비율 */
@@ -102,5 +111,42 @@ object MissingGridRules {
         page > total - 1 -> total - 1
         page < 0 -> 0
         else -> page
+    }
+
+    // ── 🗑🙆 v1.8.3 빠진 사진 타일 아래 '바로 정리 / 남김' 버튼 줄 ─────────────
+    //
+    // 버튼을 사진 위에 겹쳐 놓지 않고 정사각형 사진 밑에 32dp 줄로 두어 사진 85% 노출 규칙(위 계산)을 그대로 지킨다.
+    // 글자는 dp 고정(toSp)이라 큰 글꼴 배율에서도 버튼 높이·글자 크기가 커지지 않는다.
+
+    /** 사진 정사각형 아래 버튼 줄의 높이(dp) */
+    const val ACTION_ROW_HEIGHT_DP = 32f
+    /** 사진과 버튼 줄 사이 간격(dp) */
+    const val ACTION_ROW_GAP_DP = 3f
+    /** 버튼 두 개 사이 간격(dp) */
+    const val ACTION_BUTTON_GAP_DP = 4f
+    /** 버튼 글자 크기(dp 고정) */
+    const val ACTION_TEXT_DP = 10f
+    /** 버튼 글자가 넘치지 않기 위한 최소 버튼 폭(dp) */
+    const val ACTION_MIN_BUTTON_WIDTH_DP = 36f
+
+    /** 타일 한 변(dp)에서 버튼 하나의 폭(dp) */
+    fun actionButtonWidthDp(tileDp: Float): Float =
+        ((tileDp - ACTION_BUTTON_GAP_DP) / 2f).coerceAtLeast(0f)
+
+    /** 가장 좁은 4열·360dp 화면에서도 두 버튼이 잘리지 않고 들어가는지 */
+    fun actionButtonsFit(tileDp: Float): Boolean = actionButtonWidthDp(tileDp) >= ACTION_MIN_BUTTON_WIDTH_DP
+
+    /** 🗑 버튼 문구 — ⭐ 즐겨찾기는 보호 안내, 4열의 좁은 타일은 글자만 */
+    fun actionDeleteLabel(columns: Int, favorite: Boolean): String = when {
+        favorite -> if (normalizeColumns(columns) >= 4) "⭐" else "⭐ 보호"
+        normalizeColumns(columns) >= 4 -> "정리"
+        else -> "🗑 정리"
+    }
+
+    /** 🙆 버튼 문구 — 이미 남김(kept)이면 ✓ 표시 */
+    fun actionKeepLabel(columns: Int, kept: Boolean): String = when {
+        normalizeColumns(columns) >= 4 -> if (kept) "✓남김" else "남김"
+        kept -> "✓ 남김"
+        else -> "🙆 남김"
     }
 }

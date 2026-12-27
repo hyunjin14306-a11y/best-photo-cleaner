@@ -1783,6 +1783,93 @@ object SelfCheck {
             )
         }
 
+        // 58) ⚡ v1.8.3 패스트 스크롤 길게 누르기 가드·가장자리 히트 띠·버튼 여백
+        run {
+            val longPressOk = FastScrollMath.LONG_PRESS_MS in 350L..400L
+            val armOk = FastScrollMath.isLongPressArmed(FastScrollMath.LONG_PRESS_MS, 0f, 8f) &&
+                !FastScrollMath.isLongPressArmed(FastScrollMath.LONG_PRESS_MS - 1, 0f, 8f) &&
+                !FastScrollMath.isLongPressArmed(FastScrollMath.LONG_PRESS_MS + 50, 9f, 8f) &&
+                FastScrollMath.isLongPressArmed(1_000L, 8f, 8f)
+            val edgeOk = FastScrollMath.hitsEdgeStrip(0f) && FastScrollMath.hitsEdgeStrip(13.9f) &&
+                !FastScrollMath.hitsEdgeStrip(FastScrollMath.EDGE_HIT_DP) && !FastScrollMath.hitsEdgeStrip(-1f) &&
+                FastScrollMath.EDGE_HIT_DP < 36f && FastScrollMath.EDGE_CLEARANCE_DP > FastScrollMath.EDGE_HIT_DP
+            // v1.8.0~1.8.2의 36dp 히트 띠 안에 있던 버튼들이 이제는 가장자리에서 16dp 이상 안쪽에 있다
+            val memoryPillEdge = 16f + 3f      // 추천 목록 end 16dp + 4열 타일 안 '정리/✓ 남김' 패딩 3dp (가장 좁은 경우)
+            val timelineToggleEdge = 16f + 3f  // 타임라인·달력·즐겨찾기 그리드 end 16dp + 3·4열 ✓ 토글 패딩 3dp
+            val missingCheckEdge = MissingGridRules.GRID_END_PADDING_DP // 빠진 사진 체크 원 터치 영역(34dp) 끝
+            val oldOverlap = listOf(memoryPillEdge, timelineToggleEdge, missingCheckEdge).count { it < 36f }
+            val clearOk = FastScrollMath.isClearOfEdgeStrip(memoryPillEdge) &&
+                FastScrollMath.isClearOfEdgeStrip(timelineToggleEdge) &&
+                FastScrollMath.isClearOfEdgeStrip(missingCheckEdge) &&
+                !FastScrollMath.isClearOfEdgeStrip(10f)
+            val thumbOk = FastScrollMath.thumbWidthDp(false) == FastScrollMath.THUMB_IDLE_DP &&
+                FastScrollMath.thumbWidthDp(true) == FastScrollMath.THUMB_ARMED_DP &&
+                FastScrollMath.THUMB_ARMED_DP > FastScrollMath.THUMB_IDLE_DP &&
+                FastScrollMath.THUMB_ARMED_DP <= FastScrollMath.EDGE_HIT_DP &&
+                FastScrollMath.armedHint().contains("길게")
+            val ok = longPressOk && armOk && edgeOk && clearOk && oldOverlap == 3 && thumbOk
+            results.add(
+                Result(
+                    "⚡ 패스트 스크롤 길게 누르기(${FastScrollMath.LONG_PRESS_MS}ms) 가드·가장자리 ${FastScrollMath.EDGE_HIT_DP.toInt()}dp 히트 띠·버튼 여백(v1.8.3)",
+                    ok,
+                    "길게 누르기 ${FastScrollMath.LONG_PRESS_MS}ms(350~400)=$longPressOk · 판정 ${FastScrollMath.LONG_PRESS_MS}ms→${FastScrollMath.isLongPressArmed(FastScrollMath.LONG_PRESS_MS, 0f, 8f)}·" +
+                        "${FastScrollMath.LONG_PRESS_MS - 1}ms→${FastScrollMath.isLongPressArmed(FastScrollMath.LONG_PRESS_MS - 1, 0f, 8f)}·슬롭초과→${FastScrollMath.isLongPressArmed(FastScrollMath.LONG_PRESS_MS + 50, 9f, 8f)} · " +
+                        "히트 띠 0→${FastScrollMath.hitsEdgeStrip(0f)}·14→${FastScrollMath.hitsEdgeStrip(FastScrollMath.EDGE_HIT_DP)} · 여백 19/19/16dp→${clearOk} · 예전 36dp 띠 안에 있던 버튼 ${oldOverlap}/3 · " +
+                        "손잡이 ${FastScrollMath.thumbWidthDp(false).toInt()}dp→${FastScrollMath.thumbWidthDp(true).toInt()}dp · 안내 '${FastScrollMath.armedHint()}'"
+                )
+            )
+        }
+
+        // 59) 📦 v1.8.3 빠진 사진 바로 정리·남김 규칙(제외 폴더 포함·즐겨찾기 보호·폴더 설정 유지·상태 일관성·버튼 폭)
+        run {
+            fun gp(id: Long, bucket: String) = GalleryPhoto(
+                id = id, uri = Uri.parse("content://test/p$id"), displayName = "P$id.jpg",
+                dateTakenMs = 1_800_000_000_000L, dateModifiedMs = 1_800_000_000_000L,
+                bucketId = bucket, bucketName = bucket, width = 10, height = 10,
+                sizeBytes = 1_000L, mimeType = "image/jpeg"
+            )
+            val photos = listOf(gp(1L, "카메라"), gp(2L, "카메라"), gp(3L, "EPIK"), gp(4L, "카메라"))
+            val favorites = setOf(4L)
+            val exc = setOf("EPIK")
+            val canOk = MissingDirectRules.canDirectDelete(1L, favorites) && !MissingDirectRules.canDirectDelete(4L, favorites)
+            val targets = MissingDirectRules.deleteTargets(listOf(1L, 2L, 3L, 4L, 99L), photos, favorites)
+            val targetOk = targets.map { it.id } == listOf(1L, 2L, 3L) // 제외 폴더 3 포함 · 즐겨찾기 4·없는 99 제외
+            val exCount = MissingDirectRules.excludedFolderCount(targets, exc)
+            val notice = MissingDirectRules.excludedNotice(exCount)
+            val noticeOk = exCount == 1 && notice != null && notice.contains("제외 폴더") && notice.contains("그대로 유지") &&
+                MissingDirectRules.excludedNotice(0) == null
+            val bucketsKeepOk = MissingDirectRules.excludedBucketsAfterDirectDelete(exc) == exc
+            val kept1 = MissingDirectRules.applyKeep(setOf(9L), setOf(1L, 2L), setOf(2L, 3L), listOf(2L))
+            val keepOk = kept1.keptIds == setOf(9L, 2L) && kept1.queueIds == setOf(1L) && kept1.selectedIds == setOf(3L)
+            val del1 = MissingDirectRules.applyDelete(setOf(2L, 9L), setOf(1L, 2L), setOf(2L), listOf(2L))
+            val deleteOk = del1.keptIds == setOf(9L) && del1.queueIds == setOf(1L) && del1.selectedIds.isEmpty()
+            val preserved = MissingDirectRules.preservedKeptIds(setOf(1L, 2L, 3L, 77L), setOf(1L, 2L, 3L, 4L), setOf(4L))
+            val preservedOk = preserved == setOf(1L, 2L, 3L, 4L) // 삭제된 77 제외 · 갤러리에 남은 즐겨찾기 4 포함
+            val t3s = MissingGridRules.tileWidthDp(360f, 3)
+            val t4s = MissingGridRules.tileWidthDp(360f, 4)
+            val t3 = MissingGridRules.tileWidthDp(393f, 3)
+            val fitOk = MissingGridRules.actionButtonsFit(t3) && MissingGridRules.actionButtonsFit(t3s) &&
+                MissingGridRules.actionButtonsFit(t4s) && !MissingGridRules.actionButtonsFit(60f)
+            val labelOk = MissingGridRules.actionDeleteLabel(3, false) == "🗑 정리" &&
+                MissingGridRules.actionDeleteLabel(4, false) == "정리" &&
+                MissingGridRules.actionDeleteLabel(3, true) == "⭐ 보호" &&
+                MissingGridRules.actionKeepLabel(3, false) == "🙆 남김" &&
+                MissingGridRules.actionKeepLabel(3, true) == "✓ 남김" &&
+                MissingGridRules.actionKeepLabel(4, true) == "✓남김"
+            val ok = canOk && targetOk && noticeOk && bucketsKeepOk && keepOk && deleteOk && preservedOk && fitOk && labelOk
+            results.add(
+                Result(
+                    "📦 빠진 사진 바로 정리·남김 규칙: 제외 폴더 포함·즐겨찾기 보호·폴더 설정 유지·상태 일관성·버튼 폭(v1.8.3)",
+                    ok,
+                    "직접 정리 대상=${targets.map { it.id }}(즐겨찾기 4·없는 99 제외, 제외 폴더 3 포함)=$targetOk · 제외 폴더 안내 '${notice?.take(28)}…'=$noticeOk · " +
+                        "폴더 설정 유지=${MissingDirectRules.excludedBucketsAfterDirectDelete(exc)} · 남김→kept=${kept1.keptIds}/큐=${kept1.queueIds}/선택=${kept1.selectedIds} · " +
+                        "삭제 후 kept=${del1.keptIds}/큐=${del1.queueIds}/선택=${del1.selectedIds} · regroup 보존 kept=${preserved.sorted()} · " +
+                        "버튼 폭 393dp 3열=${fmt(MissingGridRules.actionButtonWidthDp(t3))}dp · 360dp 3열=${fmt(MissingGridRules.actionButtonWidthDp(t3s))}dp · " +
+                        "360dp 4열=${fmt(MissingGridRules.actionButtonWidthDp(t4s))}dp(최소 ${MissingGridRules.ACTION_MIN_BUTTON_WIDTH_DP.toInt()}dp)=$fitOk · 문구=$labelOk"
+                )
+            )
+        }
+
         return results
     }
 
