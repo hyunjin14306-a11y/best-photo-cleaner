@@ -22,6 +22,7 @@ import com.bestphoto.cleaner.analysis.JpgPreset
 import com.bestphoto.cleaner.analysis.MemoryRecommendation
 import com.bestphoto.cleaner.analysis.MissingDirectRules
 import com.bestphoto.cleaner.analysis.MissingPhotos
+import com.bestphoto.cleaner.analysis.OptimizedOriginalPair
 import com.bestphoto.cleaner.analysis.OutingPicker
 import com.bestphoto.cleaner.analysis.OutingSessions
 import com.bestphoto.cleaner.analysis.PhotoAnalyzer
@@ -29,6 +30,7 @@ import com.bestphoto.cleaner.analysis.PhotoFeatures
 import com.bestphoto.cleaner.analysis.PhotoGrouping
 import com.bestphoto.cleaner.analysis.PhotoScoring
 import com.bestphoto.cleaner.analysis.PhotoSessions
+import com.bestphoto.cleaner.analysis.ReviewHistoryRules
 import com.bestphoto.cleaner.analysis.SelfCheck
 import com.bestphoto.cleaner.analysis.TasteLearner
 import com.bestphoto.cleaner.analysis.VideoCleanup
@@ -251,7 +253,11 @@ data class UiState(
     /** 📍 기존 캐시에 GPS 보강 중 여부 */
     val gpsEnriching: Boolean = false,
     /** 🗜 v1.8.2 JPG 용량 최적화 시트 상태 (null이면 닫힘) */
-    val jpgOptimize: JpgOptimizeState? = null
+    val jpgOptimize: JpgOptimizeState? = null,
+    /** 🛡 v1.8.4 검토를 마쳐 '남김'으로 보호한 사진 id (SessionStore v6 저장) — 캐시 재확인 때 다시 정리 대상으로 잡지 않는다 */
+    val reviewedKeepIds: Set<Long> = emptySet(),
+    /** 🗜 v1.8.4 JPG 최적화 원본을 30일 휴지통으로 보내기 설정 — 마지막으로 고른 값을 기억한다 (API 30+ 기본 ON) */
+    val jpgTrashOriginals: Boolean = JpgOptimizeRules.defaultTrashOriginals(Build.VERSION.SDK_INT)
 )
 
 /** 🗜 v1.8.2 JPG 최적화 진입 방식 — ① 선택한 사진만 / ② 대용량 일괄 추천 */
@@ -267,8 +273,8 @@ data class JpgOptimizeState(
     val filter: JpgBatchFilter = JpgBatchFilter.MB3,
     val protectFavorites: Boolean = true,
     val preset: JpgPreset = JpgPreset.KEEP85,
-    /** false = 🛡️ 원본 유지 · 변환본 새로 저장(기본 안전값) / true = ♻️ 원본을 OS 30일 휴지통으로 */
-    val trashOriginals: Boolean = false,
+    /** false = 🛡️ 원본 유지 · 변환본 새로 저장 / true = ♻️ 원본을 OS 30일 휴지통으로 (v1.8.4: 마지막 설정 기억 · API 30+ 기본 ON) */
+    val trashOriginals: Boolean = JpgOptimizeRules.defaultTrashOriginals(Build.VERSION.SDK_INT),
     val running: Boolean = false,
     val cancelRequested: Boolean = false,
     val total: Int = 0,
@@ -284,7 +290,13 @@ data class JpgOptimizeState(
     val trashCount: Int = 0,
     /** null = 확인창 대기/해당 없음 · true = 휴지통 이동 승인 · false = 사용자가 취소 */
     val trashApproved: Boolean? = null,
-    val error: String? = null
+    val error: String? = null,
+    /** 🔎 v1.8.4 이미 최적화된 원본 찾기 — 짝지어진 변환본·원본 목록 */
+    val alreadyPairs: List<OptimizedOriginalPair> = emptyList(),
+    /** 확인 목록에서 휴지통으로 보낼 원본 id (선택 해제 가능) */
+    val alreadySelectedIds: Set<Long> = emptySet(),
+    /** 확인 목록 화면 표시 여부 */
+    val showAlreadyTrash: Boolean = false
 )
 
 class PhotoCleanerViewModel(application: Application) : AndroidViewModel(application) {
@@ -323,6 +335,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     enum class DeleteOrigin { MEMORY, TIMELINE, MISSING, VIDEO }
     /** ♻️ JPG 최적화 원본 휴지통 확인창을 기다리는 id · Android 9 이하 쓰기 권한 대기 여부 */
     private var jpgTrashIds: List<Long> = emptyList()
+    /** 🔎 v1.8.4 이 휴지통 요청이 '이미 최적화된 원본 찾기'에서 온 것인지 */
+    private var jpgTrashIsAlready = false
     private var pendingJpgStart = false
     private var jpgJob: Job? = null
     private var deleteChannel = DeleteChannel.NONE
@@ -347,10 +361,12 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val videoGranted = hasVideoPermission(application)
         if (saved != null) {
             keptCustomized = saved.keptCustomized
-            pendingRestoreKept = if (saved.keptCustomized) saved.keptIds.toSet() else null
+            // v1.8.4 — keptCustomized 가 false여도 저장된 남길 사진(keptIds)을 캐시 재확인 때 보존한다
+            pendingRestoreKept = saved.keptIds.takeIf { it.isNotEmpty() }?.toSet()
             analysisInProgress = saved.analysisInProgress
             analysisDone = saved.analysisDone
             val favorites = saved.favoriteIds.toSet()
+            val validReviewed = saved.reviewedKeepIds.toSet()
             // v1.5.0 — v1.4.1 이전 세션(v<2)에 저장된 기본값 'date'는 새 기본값 'place_time'으로 한 번만 이전한다
             val savedBasis = GroupBasis.fromKey(saved.groupBasis).let { b ->
                 if (saved.version < 2 && b == GroupBasis.DATE) GroupBasis.TIME_PLACE else b
@@ -377,6 +393,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 videoMinSize = VideoMinSize.fromKey(saved.videoMinSize),
                 viewSize = ViewSize.fromKey(saved.viewSize),
                 timelineUnit = TimelineUnit.fromKey(saved.timelineUnit),
+                reviewedKeepIds = validReviewed,
+                jpgTrashOriginals = JpgOptimizeRules.resolveTrashOriginals(saved.jpgTrashOriginals, Build.VERSION.SDK_INT),
                 growth = profile,
                 notes = notes,
                 hasLocationPermission = locGranted,
@@ -484,7 +502,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             tasteProfile = st.tasteProfile,
             manualQueueIds = st.missingIncludedIds.toList(),
             videoSort = st.videoSort.key,
-            videoMinSize = st.videoMinSize.key
+            videoMinSize = st.videoMinSize.key,
+            reviewedKeepIds = st.reviewedKeepIds.toList(),
+            jpgTrashOriginals = st.jpgTrashOriginals
         )
     }
 
@@ -554,7 +574,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         analysisJob?.cancel()
         regroupJob?.cancel()
         // 새로고침 전에 결과 화면을 보고 있었다면 사용자가 직접 바꿔 둔 남길 사진을 다시 채워 넣는다
-        if (keptCustomized && _state.value.phase == Phase.RESULT) pendingRestoreKept = _state.value.keptIds
+        if (_state.value.keptIds.isNotEmpty()) pendingRestoreKept = _state.value.keptIds
         _state.update { it.copy(loadingGallery = true) }
         loadJob = viewModelScope.launch {
             val photos = withContext(Dispatchers.IO) { repository.loadAllImages() }
@@ -585,6 +605,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     restoredCount = 0,
                     cachedCount = cached,
                     favoriteIds = favorites,
+                    reviewedKeepIds = st.reviewedKeepIds.filterTo(HashSet()) { it in validIds },
                     ungroupedIds = st.ungroupedIds.filterTo(HashSet()) { it in validIds },
                     timelineSelectedIds = st.timelineSelectedIds.filterTo(HashSet()) { it in validIds && it !in favorites },
                     missingSelectedIds = st.missingSelectedIds.filterTo(HashSet()) { it in validIds && it !in favorites },
@@ -726,10 +747,33 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    /** 묶기 모드·강도·추천 개수가 바뀌면 사용자가 직접 바꿔 둔 남김을 새 추천으로 다시 계산한다 (⭐ 즐겨찾기는 항상 보호) */
+    /** 묶기 모드·강도·추천 개수가 바뀌면 사용자가 직접 바꿔 둔 남김을 새 추천으로 다시 계산한다 (⭐ 즐겨찾기·🛡 검토 완료 보호는 항상 보호) */
     private fun resetCustomKeptForRegroup() {
         keptCustomized = false
         pendingRestoreKept = null
+        analysisDone = false
+        // v1.8.4 — 미검토 사진은 새 추천으로 다시 계산하되 reviewedKeepIds·즐겨찾기는 남긴다
+        _state.update { st ->
+            st.copy(keptIds = ReviewHistoryRules.keptForRecompute(st.keptIds, st.reviewedKeepIds, st.favoriteIds))
+        }
+    }
+
+    /** 🛡 v1.8.4 과거 보호 해제(전체 다시 보기) — reviewedKeepIds 를 비우고 새 추천으로 다시 계산한다 (⭐ 즐겨찾기는 그대로 보호) */
+    fun releaseReviewedKeeps() {
+        val count = _state.value.reviewedKeepIds.size
+        if (count == 0) return
+        keptCustomized = false
+        pendingRestoreKept = null
+        analysisDone = false
+        _state.update { st ->
+            st.copy(
+                keptIds = st.keptIds.filterTo(HashSet()) { it in st.favoriteIds },
+                reviewedKeepIds = emptySet()
+            )
+        }
+        persistSession()
+        if (_state.value.phase == Phase.RESULT) regroup()
+        setMessage("🛡 과거 보호 ${count}장을 해제했어요. 사진을 다시 추천으로 계산해요(⭐ 즐겨찾기는 그대로 보호).")
     }
 
     fun setViewSize(size: ViewSize) {
@@ -794,6 +838,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     fun setMode(mode: ShootMode) {
         if (_state.value.mode == mode) return
         _state.update { it.copy(mode = mode) }
+        resetCustomKeptForRegroup()
         persistSession()
         if (_state.value.phase == Phase.RESULT) regroup()
     }
@@ -801,6 +846,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     fun setSensitivity(sensitivity: Sensitivity) {
         if (_state.value.sensitivity == sensitivity) return
         _state.update { it.copy(sensitivity = sensitivity) }
+        resetCustomKeptForRegroup()
         persistSession()
         if (_state.value.phase == Phase.RESULT) regroup()
     }
@@ -848,7 +894,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         regroupJob?.cancel()
         analysisInProgress = false
         analysisDone = false
-        pendingRestoreKept = null
+        // v1.8.4 — 필터를 바꿔도 keptIds·reviewedKeepIds 를 지우지 않고 캐시 재확인(regroup) 때 복원한다
+        if (_state.value.keptIds.isNotEmpty()) pendingRestoreKept = _state.value.keptIds
         var filteredAfter: List<GalleryPhoto> = emptyList()
         var cachedAfter = 0
         _state.update { st ->
@@ -859,7 +906,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             next.copy(
                 phase = Phase.NEEDS_SCAN,
                 groups = emptyList(),
-                keptIds = emptySet(),
                 analyzedCount = 0,
                 progressDone = 0,
                 progressTotal = 0,
@@ -1017,10 +1063,13 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         outingStrength: OutingStrength = OutingStrength.RELAXED,
         pickPref: PickCountPref = PickCountPref.AUTO,
         taste: TasteProfile = TasteProfile(),
-        genre: PhotoGenre = PhotoGenre.AUTO
+        genre: PhotoGenre = PhotoGenre.AUTO,
+        reviewedKeep: Set<Long> = emptySet()
     ): GroupComputation {
         val items = ArrayList<ClusteredPhoto<GalleryPhoto>>(photos.size)
         for (p in photos) {
+            // 🛡 v1.8.4 변환본(Pictures/최적화_JPG)은 원본과 같은 날짜·장소라도 정리 대상 그룹에서 자동 제외
+            if (JpgOptimizeRules.isOptimizedCopy(p)) continue
             val f = features[p.id] ?: continue
             // v1.4.1 — 가로/세로 방향 게이트용으로 원본 width/height도 넘긴다
             items.add(ClusteredPhoto(p, p.dateTakenMs, f, p.width, p.height))
@@ -1069,6 +1118,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 val picks = scored.filter { it.photo.id in pickIds }.sortedWith(scoreOrder)
                 val rest = scored.filter { it.photo.id !in pickIds }.sortedWith(scoreOrder)
                 kept.addAll(pickIds)
+                // 🛡 v1.8.4 이미 검토해서 남긴 사진은 이 세션에서 다시 정리 후보가 되지 않는다
+                for (sp in scored) if (sp.photo.id in reviewedKeep) kept.add(sp.photo.id)
                 groups.add(
                     PhotoGroupUi(
                         photos = picks + rest,
@@ -1124,10 +1175,12 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             .sortedByDescending { g -> g.photos.maxOf { it.photo.dateTakenMs } }
         val singles = scoredGroups.filter { it.photos.size == 1 }
             .sortedByDescending { g -> g.photos[0].photo.dateTakenMs }
-        // 기본 '남김' = 각 그룹의 추천 컷 + 즐겨찾기(절대 삭제되지 않게 보호)
+        // 기본 '남김' = 각 그룹의 추천 컷 + 즐겨찾기(절대 삭제되지 않게 보호) + 🛡 검토 완료 보호
         val kept = HashSet<Long>()
         multi.forEach { kept.add(it.recommended.photo.id) }
-        for (g in scoredGroups) for (sp in g.photos) if (sp.photo.id in favorites) kept.add(sp.photo.id)
+        for (g in scoredGroups) for (sp in g.photos) {
+            if (sp.photo.id in favorites || sp.photo.id in reviewedKeep) kept.add(sp.photo.id)
+        }
         return GroupComputation(multi + singles, kept, items.size)
     }
 
@@ -1146,6 +1199,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val photos = snapshot.filteredPhotos
         val favorites = snapshot.favoriteIds
         val ungrouped = snapshot.ungroupedIds
+        val reviewedKeep = snapshot.reviewedKeepIds
+        val analysisDoneBefore = analysisDone
         if (photos.isEmpty()) {
             _state.update {
                 it.copy(
@@ -1162,45 +1217,40 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         regroupJob = viewModelScope.launch {
             val features = withContext(Dispatchers.Default) { collectFeatures(photos) }
             val comp = withContext(Dispatchers.Default) {
-                computeGroups(photos, mode, sens, features, favorites, ungrouped, basis, groupingMode, outingStrength, pickPref, taste, genre)
+                computeGroups(photos, mode, sens, features, favorites, ungrouped, basis, groupingMode, outingStrength, pickPref, taste, genre, reviewedKeep)
             }
             var appliedPending = false
             _state.update { cur ->
                 when {
                     cur.mode != mode || cur.sensitivity != sens || cur.groupBasis != basis ||
                         cur.groupingMode != groupingMode || cur.outingStrength != outingStrength ||
-                        cur.pickPref != pickPref || cur.tasteProfile != taste || cur.photoGenre != genre -> cur
+                        cur.pickPref != pickPref || cur.tasteProfile != taste || cur.photoGenre != genre ||
+                        cur.reviewedKeepIds != reviewedKeep -> cur
                     comp.count == 0 -> cur.copy(
                         phase = Phase.NEEDS_SCAN,
                         restoredCount = 0,
                         message = "사진을 읽을 수 없어 분석하지 못했어요. 다른 사진이나 필터로 다시 시도해 주세요."
                     )
                     else -> {
-                        val groupIds = HashSet<Long>()
-                        comp.groups.forEach { g -> g.photos.forEach { groupIds.add(it.photo.id) } }
-                        val pending = pendingRestoreKept
-                        val restored = pending?.filterTo(HashSet()) { it in groupIds }
-                        appliedPending = restored != null
-                        // 즐겨찾기는 어떤 경우에도 남길 사진 집합에 포함된다
-                        val favKept = cur.favoriteIds.filterTo(HashSet()) { it in groupIds }
-                        // v1.4.1 — 새 그룹핑에서도 사용자가 직접 바꿔 둔 '남김'(keptIds)을 유지한다.
-                        // (예전에는 민감도·모드 변경 시 기본 추천으로 되돌아가 사용자가 명시적으로 남긴 사진이
-                        //  다시 정리 대상이 될 수 있었다. 세션의 keptIds 중 새 그룹에 남아 있는 것만 보존한다.)
-                        val kept = when {
-                            restored != null -> restored + favKept
-                            // v1.8.3 — 그룹에 속한 사진뿐 아니라 갤러리에 남아 있는 사진(빠진 사진·제외 폴더 포함)의
-                            // '남김'도 유지한다. 이전에는 regroup 때 빠진 사진의 '남김'이 사라졌다.
-                            keptCustomized -> MissingDirectRules.preservedKeptIds(
-                                cur.keptIds,
-                                cur.allPhotos.mapTo(HashSet()) { it.id },
-                                cur.favoriteIds
-                            )
-                            else -> comp.keptIds + favKept
-                        }
+                        val existingIds = cur.allPhotos.mapTo(HashSet()) { it.id }
+                        // 🛡 v1.8.4 — 그룹 안이 아니라 allPhotos 에 남아 있는 모든 사진을 기준으로 보존한다.
+                        // 이미 검토를 마친 keptIds·reviewedKeepIds 는 keptCustomized 가 false 여도 캐시
+                        // 재확인(analysisDoneBefore) 때 보존해 과거 사진이 다시 정리 대상으로 잡히지 않게 한다.
+                        val decision = ReviewHistoryRules.keptAfterRegroup(
+                            currentKeptIds = cur.keptIds,
+                            reviewedKeepIds = cur.reviewedKeepIds,
+                            favoriteIds = cur.favoriteIds,
+                            existingIds = existingIds,
+                            defaultKeptIds = comp.keptIds,
+                            pendingRestoreKept = pendingRestoreKept,
+                            keptCustomized = keptCustomized,
+                            analysisDoneBefore = analysisDoneBefore
+                        )
+                        appliedPending = decision.pendingApplied
                         cur.copy(
                             phase = Phase.RESULT,
                             groups = comp.groups,
-                            keptIds = kept,
+                            keptIds = decision.keptIds,
                             analyzedCount = comp.count,
                             progressDone = comp.count,
                             progressTotal = comp.count,
@@ -1213,7 +1263,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             val now = _state.value
             if (now.phase == Phase.RESULT && now.mode == mode && now.sensitivity == sens && now.groupBasis == basis &&
                 now.groupingMode == groupingMode && now.outingStrength == outingStrength && now.pickPref == pickPref &&
-                now.tasteProfile == taste && now.photoGenre == genre) {
+                now.tasteProfile == taste && now.photoGenre == genre && now.reviewedKeepIds == reviewedKeep) {
                 if (appliedPending) pendingRestoreKept = null
                 analysisDone = true
                 analysisInProgress = false
@@ -1238,7 +1288,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val nowKept = photoId !in st.keptIds
         _state.update { cur ->
             val kept = if (nowKept) cur.keptIds + photoId else cur.keptIds - photoId
-            cur.copy(keptIds = kept)
+            val reviewed = ReviewHistoryRules.withManualKeep(cur.reviewedKeepIds, listOf(photoId), nowKept)
+            cur.copy(keptIds = kept, reviewedKeepIds = reviewed)
         }
         keptCustomized = true
         persistSession()
@@ -1249,7 +1300,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     fun keepOnly(photoId: Long, groupPhotoIds: Set<Long>) {
         _state.update { st ->
             val next = MemoryRecommendation.keepOnly(groupPhotoIds, photoId, st.favoriteIds)
-            st.copy(keptIds = (st.keptIds - groupPhotoIds) + next)
+            st.copy(
+                keptIds = (st.keptIds - groupPhotoIds) + next,
+                reviewedKeepIds = ReviewHistoryRules.withGroupKeep(st.reviewedKeepIds, groupPhotoIds, next)
+            )
         }
         keptCustomized = true
         persistSession()
@@ -1260,7 +1314,12 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     /** '🙆 모두 남기기' — 그 그룹은 아무것도 정리하지 않는다 */
     fun keepAllInGroup(groupPhotoIds: Set<Long>) {
         if (groupPhotoIds.isEmpty()) return
-        _state.update { st -> st.copy(keptIds = st.keptIds + groupPhotoIds) }
+        _state.update { st ->
+            st.copy(
+                keptIds = st.keptIds + groupPhotoIds,
+                reviewedKeepIds = st.reviewedKeepIds + groupPhotoIds
+            )
+        }
         keptCustomized = true
         persistSession()
     }
@@ -1271,7 +1330,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         _state.update { st ->
             val protect = pickIds.filterTo(HashSet()) { it in groupPhotoIds } +
                 st.favoriteIds.filterTo(HashSet()) { it in groupPhotoIds }
-            st.copy(keptIds = (st.keptIds - groupPhotoIds) + protect)
+            st.copy(
+                keptIds = (st.keptIds - groupPhotoIds) + protect,
+                reviewedKeepIds = ReviewHistoryRules.withGroupKeep(st.reviewedKeepIds, groupPhotoIds, protect)
+            )
         }
         keptCustomized = true
         persistSession()
@@ -1292,6 +1354,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 st.copy(
                     favoriteIds = st.favoriteIds + photoId,
                     keptIds = st.keptIds + photoId,
+                    reviewedKeepIds = st.reviewedKeepIds + photoId,
                     timelineSelectedIds = st.timelineSelectedIds - photoId
                 )
             }
@@ -1373,6 +1436,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             cur.copy(
                 favoriteIds = cur.favoriteIds + toAdd,
                 keptIds = cur.keptIds + toAdd,
+                reviewedKeepIds = cur.reviewedKeepIds + toAdd,
                 timelineSelectedIds = cur.timelineSelectedIds - toAdd
             )
         }
@@ -1391,7 +1455,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         _state.update { cur ->
             cur.copy(
                 timelineSelectedIds = cur.timelineSelectedIds - set,
-                keptIds = cur.keptIds + set
+                keptIds = cur.keptIds + set,
+                reviewedKeepIds = cur.reviewedKeepIds + set
             )
         }
         keptCustomized = true
@@ -1416,11 +1481,13 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             return false
         }
         val (next, entry) = result
+        val keepNow = action != SwipeAction.DELETE
         _state.update { cur ->
             cur.copy(
                 keptIds = next.keptIds,
                 timelineSelectedIds = next.timelineSelectedIds,
                 favoriteIds = next.favoriteIds,
+                reviewedKeepIds = ReviewHistoryRules.withManualKeep(cur.reviewedKeepIds, listOf(photoId), keepNow),
                 swipeUndo = (cur.swipeUndo + entry).takeLast(SWIPE_UNDO_LIMIT)
             )
         }
@@ -1445,6 +1512,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 keptIds = restored.keptIds,
                 timelineSelectedIds = restored.timelineSelectedIds,
                 favoriteIds = restored.favoriteIds,
+                reviewedKeepIds = ReviewHistoryRules.withManualKeep(cur.reviewedKeepIds, listOf(entry.photoId), entry.prevKept),
                 swipeUndo = cur.swipeUndo.dropLast(1)
             )
         }
@@ -1496,6 +1564,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             cur.copy(
                 favoriteIds = cur.favoriteIds + toAdd,
                 keptIds = cur.keptIds + toAdd,
+                reviewedKeepIds = cur.reviewedKeepIds + toAdd,
                 missingSelectedIds = cur.missingSelectedIds - toAdd
             )
         }
@@ -1521,6 +1590,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             cur.copy(
                 missingSelectedIds = next.selectedIds,
                 keptIds = next.keptIds,
+                reviewedKeepIds = cur.reviewedKeepIds + set,
                 missingIncludedIds = next.queueIds
             )
         }
@@ -1689,7 +1759,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     mode = JpgOptimizeMode.SELECTED,
                     sourceLabel = sourceLabel,
                     candidateIds = targets,
-                    selectedIds = targets.toSet()
+                    selectedIds = targets.toSet(),
+                    // 🗜 v1.8.4 — 마지막으로 고른 '원본 30일 휴지통' 설정을 시트를 다시 열어도 그대로 기억한다
+                    trashOriginals = st.jpgTrashOriginals
                 )
             )
         }
@@ -1713,7 +1785,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     sourceLabel = sourceLabel,
                     filter = filter,
                     protectFavorites = true,
-                    selectedIds = candidates.mapTo(LinkedHashSet()) { it.id }
+                    selectedIds = candidates.mapTo(LinkedHashSet()) { it.id },
+                    trashOriginals = st.jpgTrashOriginals
                 )
             )
         }
@@ -1784,10 +1857,16 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun setJpgTrashOriginals(trash: Boolean) {
+        val j = _state.value.jpgOptimize ?: return
+        if (j.running) return
         _state.update { cur ->
-            val j = cur.jpgOptimize ?: return@update cur
-            if (j.running) cur else cur.copy(jpgOptimize = j.copy(trashOriginals = trash))
+            cur.copy(
+                jpgOptimize = cur.jpgOptimize?.copy(trashOriginals = trash),
+                jpgTrashOriginals = trash
+            )
         }
+        // 🗜 v1.8.4 — 앱을 꺼다 켜도 유저가 마지막으로 고른 설정을 기억한다 (SessionStore v6)
+        persistSession()
     }
 
     /** 중단 — 다음 사진으로 넘어가기 전에 멈춘다 (원본 휴지통은 실행하지 않는다) */
@@ -1860,7 +1939,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     trashRequested = false,
                     trashCount = 0,
                     trashApproved = null,
-                    error = null
+                    error = null,
+                    alreadyPairs = emptyList(),
+                    alreadySelectedIds = emptySet(),
+                    showAlreadyTrash = false
                 )
             )
         }
@@ -1927,7 +2009,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 } ?: cur
             }
             // ♻️ 실제로 변환 성공하고 원본보다 작아진 사진만 OS 30일 휴지통 후보로 넘긴다
-            val trashTargets = if (trashOriginals && !cancelled) JpgOptimizeRules.trashTargetIds(results, true) else emptyList()
+            val trashTargets = if (trashOriginals && !cancelled && JpgOptimizeRules.supportsTrash(Build.VERSION.SDK_INT)) {
+                JpgOptimizeRules.trashTargetIds(results, true)
+            } else emptyList()
             if (cancelled) {
                 setMessage("⏹ JPG 최적화를 중단했어요 — 변환 완료 ${report.converted}장 · 건너뜀 ${report.skipped}장 · 실패 ${report.failed}장 (원본은 그대로 둬요)")
             } else if (trashTargets.isNotEmpty()) {
@@ -1942,39 +2026,120 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     }
 
     /** ♻️ 변환 성공 + 더 작아진 원본만 MediaStore.createTrashRequest(resolver, uris, true)로 OS 30일 휴지통 이동 */
-    private fun requestTrashJpgOriginals(ids: List<Long>) {
+    private fun requestTrashJpgOriginals(ids: List<Long>, fromAlready: Boolean = false) {
+        val app = getApplication<Application>()
+        if (!JpgOptimizeRules.supportsTrash(Build.VERSION.SDK_INT)) {
+            setMessage("♻️ 원본 30일 휴지통 이동은 Android 11 이상에서 지원돼요. 원본은 그대로 있고 변환본은 ${JpgOptimizeRules.folderLabel()}에 있어요.")
+            return
+        }
         val st = _state.value
         val byId = st.allPhotos.associateBy { it.id }
-        val uris = ids.mapNotNull { byId[it]?.uri }
+        val validIds = ids.distinct().filter { it in byId }
+        val uris = validIds.mapNotNull { byId[it]?.uri }
         val report = st.jpgOptimize?.report
         if (uris.isEmpty()) {
-            if (report != null) setMessage("🗜 JPG 최적화 완료 — " + JpgOptimizeRules.summaryText(report))
+            if (report != null && !fromAlready) setMessage("🗜 JPG 최적화 완료 — " + JpgOptimizeRules.summaryText(report))
             return
         }
         try {
             val pending = MediaStore.createTrashRequest(
-                getApplication<Application>().contentResolver,
+                app.contentResolver,
                 uris,
                 true
             )
-            jpgTrashIds = ids
+            jpgTrashIds = validIds
+            jpgTrashIsAlready = fromAlready
             deleteChannel = DeleteChannel.JPG_TRASH
             _state.update { cur ->
                 cur.copy(
                     pendingPlan = DeletePlan.TrashOptimizedOriginals(pending.intentSender, uris.size),
-                    jpgOptimize = cur.jpgOptimize?.copy(trashRequested = true, trashCount = uris.size)
+                    jpgOptimize = cur.jpgOptimize?.let { j ->
+                        if (fromAlready) j.copy(trashRequested = true, trashCount = uris.size)
+                        else j.copy(trashRequested = true, trashCount = uris.size, trashApproved = null)
+                    }
                 )
             }
         } catch (t: Throwable) {
             deleteChannel = DeleteChannel.NONE
             jpgTrashIds = emptyList()
+            jpgTrashIsAlready = false
             _state.update { cur -> cur.copy(jpgOptimize = cur.jpgOptimize?.copy(trashRequested = false, trashCount = 0)) }
             setMessage("🗜 변환은 끝났지만 원본 휴지통 요청을 만들지 못했어요: ${t.message ?: "알 수 없는 오류"} — 원본은 그대로 있고 변환본은 ${JpgOptimizeRules.folderLabel()}에 있어요.")
         }
     }
 
+    /** 🔎 v1.8.4 이미 최적화된 원본 찾기 — 목록·통계만 모으고 실제 이동은 목록에서 고른 뒤 OS 확인창으로만 */
+    fun openAlreadyOptimizedTrash() {
+        val st = _state.value
+        val j = st.jpgOptimize ?: return
+        if (j.running) return
+        val pairs = JpgOptimizeRules.findAlreadyOptimizedOriginals(
+            allPhotos = st.allPhotos,
+            favoriteIds = st.favoriteIds,
+            protectFavorites = true
+        )
+        if (pairs.isEmpty()) {
+            setMessage("🔎 이미 최적화된 원본을 찾지 못했어요. ${JpgOptimizeRules.folderLabel()} 변환본과 짝이 맞는 원본이 없어요.")
+            return
+        }
+        _state.update { cur ->
+            cur.copy(
+                jpgOptimize = cur.jpgOptimize?.copy(
+                    alreadyPairs = pairs,
+                    alreadySelectedIds = pairs.mapTo(LinkedHashSet()) { it.original.id },
+                    showAlreadyTrash = true
+                )
+            )
+        }
+    }
+
+    fun toggleAlreadyOriginal(originalId: Long) {
+        _state.update { cur ->
+            val j = cur.jpgOptimize ?: return@update cur
+            val next = if (originalId in j.alreadySelectedIds) j.alreadySelectedIds - originalId else j.alreadySelectedIds + originalId
+            cur.copy(jpgOptimize = j.copy(alreadySelectedIds = next))
+        }
+    }
+
+    fun selectAllAlreadyOriginals(all: Boolean) {
+        _state.update { cur ->
+            val j = cur.jpgOptimize ?: return@update cur
+            cur.copy(jpgOptimize = j.copy(alreadySelectedIds = if (all) j.alreadyPairs.mapTo(HashSet()) { it.original.id } else emptySet()))
+        }
+    }
+
+    fun cancelAlreadyOptimizedTrash() {
+        _state.update { cur -> cur.copy(jpgOptimize = cur.jpgOptimize?.copy(showAlreadyTrash = false)) }
+    }
+
+    /** 🔎 확인 목록에서 고른 원본만 OS 30일 휴지통 확인창으로 보낸다 (체크 해제한 원본은 유지) */
+    fun trashSelectedAlreadyOriginals() {
+        val j = _state.value.jpgOptimize ?: return
+        val ids = j.alreadyPairs.filter { it.original.id in j.alreadySelectedIds }.map { it.original.id }
+        if (ids.isEmpty()) {
+            setMessage("♻️ 휴지통으로 보낼 원본을 하나 이상 골라 주세요.")
+            return
+        }
+        requestTrashJpgOriginals(ids, fromAlready = true)
+    }
+
+    /** ♻️ 완료 화면 사후 정리 — 변환 성공+더 작아진 원본 중 아직 안 보낸 사진을 다시 OS 확인창으로 */
+    fun trashPendingJpgOriginals() {
+        val st = _state.value
+        val j = st.jpgOptimize ?: return
+        if (j.running) return
+        val report = j.report ?: return
+        val existing = st.allPhotos.mapTo(HashSet()) { it.id }
+        val ids = JpgOptimizeRules.pendingTrashOriginals(report.items, existing, j.trashApproved)
+        if (ids.isEmpty()) {
+            setMessage("♻️ 휴지통으로 보낼 변환 완료 원본이 없어요.")
+            return
+        }
+        requestTrashJpgOriginals(ids)
+    }
+
     /** ♻️ 승인된 JPG 최적화 원본을 갤러리 상태에서 제거 (변환본은 최적화_JPG 폴더에 그대로 남는다) */
-    private fun finishJpgTrash(ids: List<Long>) {
+    private fun finishJpgTrash(ids: List<Long>, already: Boolean = false) {
         if (ids.isEmpty()) return
         val idSet = ids.toSet()
         _state.update { st ->
@@ -1989,6 +2154,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 favoriteIds = st.favoriteIds - idSet,
                 ungroupedIds = st.ungroupedIds - idSet,
                 keptIds = st.keptIds - idSet,
+                reviewedKeepIds = st.reviewedKeepIds - idSet,
                 notes = st.notes - idSet,
                 swipeUndo = st.swipeUndo.filterNot { it.photoId in idSet },
                 cachedCount = countCached(filtered)
@@ -2003,7 +2169,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         saveNotesAsync()
         if (_state.value.phase == Phase.RESULT) regroup() else persistSession()
         loadTrash()
-        setMessage("♻️ JPG 변환을 마친 원본 ${ids.size}장을 30일 휴지통으로 옮겼어요. 변환본은 ${JpgOptimizeRules.folderLabel()}에 있어요.")
+        setMessage(
+            if (already) "♻️ 이미 최적화된 원본 ${ids.size}장을 30일 휴지통으로 옮겼어요. 변환본은 ${JpgOptimizeRules.folderLabel()}에 있어요."
+            else "♻️ JPG 변환을 마친 원본 ${ids.size}장을 30일 휴지통으로 옮겼어요. 변환본은 ${JpgOptimizeRules.folderLabel()}에 있어요."
+        )
     }
 
     private fun startDeleteUris(uris: List<android.net.Uri>, ids: List<Long>) {
@@ -2138,11 +2307,29 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
 
             DeleteChannel.JPG_TRASH -> {
                 val ids = jpgTrashIds
+                val fromAlready = jpgTrashIsAlready
                 jpgTrashIds = emptyList()
+                jpgTrashIsAlready = false
                 deleteChannel = DeleteChannel.NONE
                 if (approved) {
-                    _state.update { cur -> cur.copy(jpgOptimize = cur.jpgOptimize?.copy(trashApproved = true)) }
-                    finishJpgTrash(ids)
+                    if (fromAlready) {
+                        val gone = ids.toSet()
+                        _state.update { cur ->
+                            cur.copy(jpgOptimize = cur.jpgOptimize?.let { j ->
+                                j.copy(
+                                    alreadyPairs = j.alreadyPairs.filterNot { it.original.id in gone },
+                                    alreadySelectedIds = j.alreadySelectedIds - gone,
+                                    showAlreadyTrash = false
+                                )
+                            })
+                        }
+                        finishJpgTrash(ids, already = true)
+                    } else {
+                        _state.update { cur -> cur.copy(jpgOptimize = cur.jpgOptimize?.copy(trashApproved = true)) }
+                        finishJpgTrash(ids)
+                    }
+                } else if (fromAlready) {
+                    setMessage("원본 휴지통 이동을 취소했어요. 원본은 그대로 있어요.")
                 } else {
                     _state.update { cur -> cur.copy(jpgOptimize = cur.jpgOptimize?.copy(trashApproved = false)) }
                     setMessage("원본 휴지통 이동을 취소했어요. 원본은 그대로 있고 변환본은 ${JpgOptimizeRules.folderLabel()}에 저장돼 있어요.")
@@ -2157,6 +2344,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         deleteChannel = DeleteChannel.NONE
         if (wasJpgTrash) {
             jpgTrashIds = emptyList()
+            jpgTrashIsAlready = false
             _state.update { cur -> cur.copy(jpgOptimize = cur.jpgOptimize?.copy(trashRequested = false, trashCount = 0, trashApproved = null)) }
             setMessage("원본 휴지통 확인창을 열지 못했어요${if (reason.isNullOrBlank()) "" else ": $reason"} — 변환본은 ${JpgOptimizeRules.folderLabel()}에 저장돼 있고 원본은 그대로 있어요.")
             return
@@ -2268,6 +2456,16 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         _state.update { st ->
             val remaining = st.allPhotos.filterNot { it.id in idSet }
             val filtered = applyFilter(remaining, st.albumId, st.periodDays, st.yearFilter, st.excludedBuckets)
+            val remainingIds = remaining.mapTo(HashSet()) { it.id }
+            // 🛡 v1.8.4 — 삭제된 사진이 속했던 그룹의 살아남은 형제를 자동으로 keptIds·reviewedKeepIds 에 넣는다.
+            // 다음 캐시 재확인 때 이 형제들이 다시 정리 대상으로 잡히지 않게 한다.
+            val review = ReviewHistoryRules.afterFinishDelete(
+                keptIds = st.keptIds,
+                reviewedKeepIds = st.reviewedKeepIds,
+                deletedIds = idSet,
+                groupPhotoIds = st.groups.map { it.photoIds },
+                remainingIds = remainingIds
+            )
             st.copy(
                 allPhotos = remaining,
                 filteredPhotos = filtered,
@@ -2276,12 +2474,14 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 missingIncludedIds = st.missingIncludedIds - idSet,
                 favoriteIds = st.favoriteIds - idSet,
                 ungroupedIds = st.ungroupedIds - idSet,
-                keptIds = st.keptIds - idSet,
+                keptIds = review.keptIds,
+                reviewedKeepIds = review.reviewedKeepIds,
                 notes = st.notes - idSet,
                 swipeUndo = st.swipeUndo.filterNot { it.photoId in idSet },
                 cachedCount = countCached(filtered)
             )
         }
+        keptCustomized = true
         saveNotesAsync()
         if (_state.value.phase == Phase.RESULT) {
             regroup()

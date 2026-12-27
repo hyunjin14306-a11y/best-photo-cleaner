@@ -2,6 +2,7 @@ package com.bestphoto.cleaner.analysis
 
 import com.bestphoto.cleaner.data.GalleryPhoto
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -93,6 +94,17 @@ data class JpgOptimizeReport(
         get() = if (originalBytes > 0L) (savedBytes * 100.0 / originalBytes).roundToInt().coerceIn(0, 100) else 0
 }
 
+/** 🔎 v1.8.4 이미 최적화된 변환본(`*_opt.jpg`)과 그 원본의 짝 — 원본만 OS 휴지통으로 보내면 중복이 사라진다 */
+data class OptimizedOriginalPair(
+    val copy: GalleryPhoto,
+    val original: GalleryPhoto,
+    /** 양쪽 촬영 시각 차이(ms). 한쪽이라도 촬영 시각을 모르면 null */
+    val dateDiffMs: Long?
+) {
+    /** 원본에서 변환본을 뺀 절감 용량(바이트) */
+    val savedBytes: Long get() = (original.sizeBytes - copy.sizeBytes).coerceAtLeast(0L)
+}
+
 /**
  * 🗜 v1.8.2 JPG 용량 최적화의 안전·품질 가드 규칙 (순수 Kotlin · 자가 점검 가능)
  *
@@ -138,6 +150,127 @@ object JpgOptimizeRules {
     fun isOptimizedCopy(p: GalleryPhoto): Boolean {
         val b = p.bucketName.replace(" ", "")
         return b.contains(OPTIMIZED_FOLDER, ignoreCase = true)
+    }
+
+    /**
+     * 🛡 v1.8.4 정리 대상 풀 — 변환본(최적화_JPG)은 추천·나들이 묶기·빠진 사진 분류에서 자동 제외한다.
+     * (allPhotos 에는 그대로 남아 원본 매칭·타임라인 확인에 쓴다)
+     */
+    fun cleanupPool(photos: List<GalleryPhoto>): List<GalleryPhoto> = photos.filterNot { isOptimizedCopy(it) }
+
+    // ── ♻️ v1.8.4 원본 휴지통 기본값 · 사후 정리 · 이미 최적화된 원본 찾기 ─────────────────
+
+    /** OS 30일 휴지통(MediaStore.createTrashRequest)을 지원하는 최소 API (Android 11) */
+    const val TRASH_MIN_SDK = 30
+
+    /** 이미 최적화된 원본 매칭 시 촬영 시각 허용 오차(ms) */
+    const val ALREADY_MATCH_WINDOW_MS = 2_000L
+
+    /** API 30+ 는 OS 30일 휴지통으로 안전하게 보낼 수 있어 기본 ON, 이하는 영구 삭제 위험이 있어 기본 OFF */
+    fun defaultTrashOriginals(sdkInt: Int): Boolean = sdkInt >= TRASH_MIN_SDK
+
+    /** 저장된 설정이 있으면 그대로 기억하고, 없으면(v1~v5 또는 첫 실행) 기기 API 기본값 */
+    fun resolveTrashOriginals(saved: Boolean?, sdkInt: Int): Boolean = saved ?: defaultTrashOriginals(sdkInt)
+
+    fun supportsTrash(sdkInt: Int): Boolean = sdkInt >= TRASH_MIN_SDK
+
+    /** 30일 휴지통의 솔직한 안내 — 토글 설명·완료 카드에 쓴다 */
+    fun trashHonestNotice(): String =
+        "30일 휴지통으로 옮겨야 중복이 사라지며, 휴지통 안 파일은 30일 뒤 자동 삭제됩니다. " +
+            "지금 바로 용량을 비우려면 삼성 갤러리 → ≡ → 휴지통 → 비우기를 눌러 주세요."
+
+    /**
+     * ♻️ v1.8.4 완료 화면 사후 정리 — 변환 성공 + 더 작아진 원본 중 아직 갤러리에 남아 있고
+     * OS 휴지통 승인 전인 id. 원본 유지로 돌렸거나 휴지통 확인창을 취소·실패했을 때 다시 보낼 수 있다.
+     */
+    fun pendingTrashOriginals(
+        results: List<JpgItemResult>,
+        existingIds: Set<Long>,
+        trashApproved: Boolean?
+    ): List<Long> {
+        if (trashApproved == true) return emptyList()
+        return results.filter {
+            it.status == JpgItemStatus.CONVERTED &&
+                it.originalBytes > 0L && it.newBytes > 0L && it.newBytes < it.originalBytes &&
+                it.id in existingIds
+        }.map { it.id }.distinct()
+    }
+
+    /** 확장자를 뗀 파일 이름 */
+    private fun stemOf(name: String): String {
+        val dot = name.lastIndexOf('.')
+        return if (dot > 0) name.substring(0, dot) else name
+    }
+
+    /** 원본 파일 이름의 정규화 stem (확장자 제거 · 소문자) */
+    fun plainStem(displayName: String): String = stemOf(displayName.trim()).lowercase(Locale.US)
+
+    /**
+     * 변환본 파일 이름 `IMG_1234_opt.jpg` / `IMG_1234_opt_2.jpg` → 정규화 base stem `img_1234`.
+     * `_opt` / `_opt_숫자` 로 끝나지 않으면 null.
+     */
+    fun optimizedBaseStem(displayName: String): String? {
+        val base = stemOf(displayName.trim()).lowercase(Locale.US)
+        val m = OPT_SUFFIX.matchEntire(base) ?: return null
+        return m.groupValues[1].trim().takeIf { it.isNotEmpty() }
+    }
+
+    private val OPT_SUFFIX = Regex("^(.+)_opt(?:_\\d+)?$")
+
+    /**
+     * 🔎 v1.8.4 이미 최적화된 원본 찾기 — `Pictures/최적화_JPG/`의 `*_opt.jpg`·`*_opt_2.jpg` 와
+     * 다른 폴더의 원본을 안전하게 짝지어 돌려준다. 실제 삭제는 하지 않는다(유저 확인 후 OS 휴지통 확인창).
+     *  - 정규화 base stem 일치 (확장자·`_opt(_N)` 제거 · 소문자)
+     *  - 양쪽 모두 촬영 시각이 있으면 차이 [ALREADY_MATCH_WINDOW_MS] 이내
+     *  - 촬영 시각이 없으면 원본 용량이 변환본보다 엄격히 큰 경우만 인정 (항상 원본 > 변환본)
+     *  - 자기 자신·같은 폴더·[protectFavorites] 의 즐겨찾기 원본은 제외, 한 원본은 한 번만
+     */
+    fun findAlreadyOptimizedOriginals(
+        allPhotos: List<GalleryPhoto>,
+        favoriteIds: Set<Long> = emptySet(),
+        protectFavorites: Boolean = true
+    ): List<OptimizedOriginalPair> {
+        val copies = allPhotos.filter { isOptimizedCopy(it) }
+        if (copies.isEmpty()) return emptyList()
+        val originalsByStem: Map<String, List<GalleryPhoto>> = allPhotos.filter { p ->
+            !isOptimizedCopy(p) && p.id > 0L &&
+                (!protectFavorites || p.id !in favoriteIds) &&
+                isSupportedImage(p.mimeType, p.displayName)
+        }.groupBy { plainStem(it.displayName) }
+
+        class Ranked(val pair: OptimizedOriginalPair, val dated: Boolean, val diff: Long)
+        val ranked = ArrayList<Ranked>()
+        for (c in copies) {
+            val stem = optimizedBaseStem(c.displayName) ?: continue
+            val cands = originalsByStem[stem] ?: continue
+            for (o in cands) {
+                if (o.id == c.id) continue
+                if (o.bucketName == c.bucketName) continue          // 같은 폴더(최적화_JPG)는 제외
+                if (o.sizeBytes <= c.sizeBytes) continue            // 원본이 더 큰 경우만 인정
+                val bothDated = c.dateTakenMs > 0L && o.dateTakenMs > 0L
+                val diff = if (bothDated) abs(c.dateTakenMs - o.dateTakenMs) else Long.MAX_VALUE
+                if (bothDated && diff > ALREADY_MATCH_WINDOW_MS) continue
+                ranked.add(Ranked(OptimizedOriginalPair(c, o, if (bothDated) diff else null), bothDated, diff))
+            }
+        }
+        ranked.sortWith(
+            compareBy<Ranked> { if (it.dated) 0 else 1 }
+                .thenBy { if (it.dated) it.diff else 0L }
+                .thenByDescending { it.pair.savedBytes }
+                .thenByDescending { it.pair.original.id }
+        )
+        val usedCopies = HashSet<Long>()
+        val usedOriginals = HashSet<Long>()
+        val out = ArrayList<OptimizedOriginalPair>()
+        for (r in ranked) {
+            val cid = r.pair.copy.id
+            val oid = r.pair.original.id
+            if (cid in usedCopies || oid in usedOriginals) continue
+            usedCopies.add(cid)
+            usedOriginals.add(oid)
+            out.add(r.pair)
+        }
+        return out.sortedWith(compareByDescending<OptimizedOriginalPair> { it.savedBytes }.thenByDescending { it.original.id })
     }
 
     fun isSupportedImage(mimeType: String, displayName: String): Boolean {

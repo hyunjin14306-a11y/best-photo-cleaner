@@ -2723,7 +2723,8 @@ private fun MemoryTabContent(
                         singleCount = singleCount,
                         keptCount = keptCount,
                         deleteCount = deleteCount,
-                        deleteBytes = deleteBytes
+                        deleteBytes = deleteBytes,
+                        onReleaseReviewedKeeps = viewModel::releaseReviewedKeeps
                     )
                 }
 
@@ -6702,8 +6703,10 @@ private fun SummaryCard(
     singleCount: Int,
     keptCount: Int,
     deleteCount: Int,
-    deleteBytes: Long
+    deleteBytes: Long,
+    onReleaseReviewedKeeps: () -> Unit = {}
 ) {
+    var confirmRelease by remember { mutableStateOf(false) }
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -6735,6 +6738,90 @@ private fun SummaryCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 lineHeight = 18.sp
             )
+            // 🛡 v1.8.4 — 이미 정리·남김을 마친 과거 사진은 캐시 재확인 때 다시 정리 대상으로 잡히지 않는다
+            if (state.reviewedKeepIds.isNotEmpty()) {
+                val reviewedCount = state.reviewedKeepIds.count { it in state.keptIds || it in state.favoriteIds }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "🛡 과거 보호 ${state.reviewedKeepIds.size}장 — 이미 정리·남김을 마친 사진은 다시 정리 대상으로 잡지 않아요.",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.tertiary,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (!confirmRelease) {
+                    OutlinedButton(
+                        onClick = { confirmRelease = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            "🛡 과거 보호 해제(전체 다시 보기)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            textAlign = TextAlign.Center,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "⚠️ 정말 해제할까요? 과거 보호 ${state.reviewedKeepIds.size}장(그중 남길 사진 ${reviewedCount}장)이 다시 새 추천으로 계산돼 정리 후보에 나올 수 있어요. ⭐ 즐겨찾기는 그대로 보호돼요.",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                lineHeight = 17.sp
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        confirmRelease = false
+                                        onReleaseReviewedKeeps()
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Text("해제", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 2, textAlign = TextAlign.Center)
+                                }
+                                OutlinedButton(
+                                    onClick = { confirmRelease = false },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Text("취소", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 2, textAlign = TextAlign.Center)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

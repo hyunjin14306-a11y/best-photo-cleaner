@@ -7,7 +7,37 @@
 - Google ML Kit Face Detection (번들 모델 · 오프라인)
 - 100% 온디바이스 · **네트워크 권한 없음**
 
-> **현재 버전: v1.8.3 (versionCode 15)** — 📦 빠진 사진 바로 정리·남김(수동 큐 생략, 제외 폴더 사진도 직접 정리 · 폴더 설정 유지) · ⚡ 패스트 스크롤 길게 누르기(380ms) 가드 + 14dp 가장자리 히트 띠로 `정리`/`남김` 버튼 탭 충돌 해결 · `apk-latest` 릴리스 본문 v1.8.3 동기화 · 자가 점검 59항목 · v1.8.2 기능 전부 유지
+> **현재 버전: v1.8.4 (versionCode 16)** — ♻️ JPG 최적화 원본 30일 휴지통 설정 기억(API 30+ 기본 ON) + 완료 화면 사후 정리 버튼 + 🔎 이미 최적화된 원본 찾아 휴지통 · 🛡 캐시 재확인 때 과거 사진이 다시 정리 대상으로 잡히지 않게 검토 완료 보호(`reviewedKeepIds`·SessionStore v6) · 변환본(`최적화_JPG`) 정리 그룹·빠진 사진 제외 · 자가 점검 63항목 · v1.8.3 기능 전부 유지
+
+---
+
+## ♻️🛡 v1.8.4 업데이트 (JPG 원본 휴지통 설정·사후 정리 + 과거 사진 재편입 버그 수정)
+
+### 원인
+- `trashOriginals` 기본값이 `false`(원본 유지)이고 저장되지 않아, 시트를 열 때마다 원본 유지로 돌아갔어요. 완료 화면에 원본을 사후에 휴지통으로 보내는 버튼도 없었고, 이미 변환본과 원본이 공존해 용량이 늘어난 기기에서 원본만 찾아 정리하는 기능도 없었습니다.
+- `Pictures/최적화_JPG/*_opt.jpg`가 `batchCandidates`에서만 빠지고 `computeGroups`·`MissingPhotos`에서는 빠지지 않아, `DATE_TAKEN`을 그대로 복사한 변환본이 원본과 같은 날짜·나들이·중복 그룹에 섞였습니다.
+- `finishDelete`·`finishJpgTrash`가 남은 형제를 보호 집합에 남기지 않고, `regroup`이 `groupIds` 안의 사진만 복원했으며 `resetForFilter`·`resetCustomKeptForRegroup`이 `keptIds`를 비웠습니다. 그래서 앱을 다시 열어 캐시를 재확인하면 이미 정리·남김을 마친 과거 사진이 다시 정리 후보로 잡혔습니다.
+
+### 1. ♻️ JPG 원본 휴지통 설정 기억 · 사후 정리 (`SessionStore` v6 · `PhotoCleanerViewModel` · `JpgOptimizeSheet`)
+- `♻️ JPG 변환 후 원본을 30일 휴지통으로 보내기 (기억됨)` 스위치 — **API 30+ 기본 ON**, API 29 이하 기본 OFF(영구 삭제 위험 방지), 마지막으로 고른 값을 `SessionStore` v6에 저장(v1~v5 하위 호환).
+- 안전 가드 유지: **변환 성공 + 3% 이상 작아진 사진만** OS `MediaStore.createTrashRequest(..., true)` 확인창에 올립니다. 실패·건너뜀 원본은 절대 넣지 않아요.
+- 완료 화면에 `♻️ 변환된 원본 N장 지금 휴지통으로 보내기` 사후 버튼 — 원본 유지로 돌렸거나 OS 확인창을 취소·실패했을 때 다시 보낼 수 있어요.
+- 🔎 `이미 최적화된 원본 찾아 휴지통 (N장 · X MB)` — `최적화_JPG`의 `*_opt.jpg`·`*_opt_2.jpg`와 다른 폴더 원본을 정규화 stem + 촬영 시각 2초 이내(없으면 원본이 더 클 때만)로 짝지어 **확인 목록**(썸네일·파일명·원본→최적화 용량·선택 해제)을 보여 주고, 유저가 확인한 원본만 OS 30일 휴지통으로 보냅니다. 자동 삭제 없음.
+- 솔직한 안내: `30일 휴지통으로 옮겨야 중복이 사라지며, 휴지통 안 파일은 30일 뒤 자동 삭제됩니다. 지금 바로 용량을 비우려면 삼성 갤러리 → ≡ → 휴지통 → 비우기를 눌러 주세요.`
+- 변환본(`최적화_JPG`)은 `allPhotos`에는 남기고, `computeGroups`(나들이·중복 정리 그룹)·`MissingPhotos` 정리 대상 풀에서는 자동 제외합니다.
+
+### 2. 🛡 캐시 재확인 때 과거 사진이 다시 정리 대상으로 잡히는 문제 근본 수정 (`ReviewHistoryRules` · `SessionStore` v6 · `PhotoCleanerViewModel` · `PhotoCleanerApp`)
+- `reviewedKeepIds`(SessionStore v6) — 검토를 마친 남김 사진을 저장해 `computeGroups`에서 항상 kept로 보호합니다.
+- `finishDelete`: 삭제된 사진이 속했던 그룹의 **살아남은 형제 사진**을 자동으로 `keptIds` + `reviewedKeepIds`에 추가하고 `keptCustomized = true`로 저장 뒤 `regroup()`.
+- `finishJpgTrash`: 기존 `keptIds`·`reviewedKeepIds`를 보존.
+- 남김으로 바꾸면(`toggleKeep`·`keepOnly`·`keepAllInGroup`·`keepPicks`·`toggleFavorite`·`keepTimelineMany`·`keepMissingMany`·스와이프) `reviewedKeepIds`에 반영, 유저가 직접 남김을 해제하면 그 사진만 `reviewedKeepIds`에서 제거.
+- `regroup`: 복원 기준을 그룹 안 → `allPhotos`의 모든 유효 id로 넓히고, `analysisDone == true` & `keptCustomized == false`여도 저장된 `keptIds`·`reviewedKeepIds`를 보존합니다. `resetForFilter`는 `keptIds`·`reviewedKeepIds`를 지우지 않고, `resetCustomKeptForRegroup`(모드·강도·추천 수·장르 변경)은 미검토 사진만 새로 추천하고 `favoriteIds` + `reviewedKeepIds`는 항상 보호합니다.
+- 이미 검토를 마친 사진만 남은 과거 그룹은 정리 후보 0장(`🙆 모두 남김`)으로 처리되어 '정리 대상' 카운트에서 빠집니다.
+- 결과 화면에 `🛡 과거 보호 N장` 표시 + `🛡 과거 보호 해제(전체 다시 보기)` 버튼(2단계 확인) — 유저가 원할 때만 해제합니다.
+
+### 3. 검증
+- `versionCode=16` `versionName=1.8.4`, 서명 SHA-256 `c5cb25c8…76f8d4` 동일(같은 키 · 덮어쓰기 업데이트), `INTERNET`·`ACCESS_NETWORK_STATE` 0개, `allowBackup="false"`.
+- 자가 점검 **63항목**(신규 60~63): JPG 원본 휴지통 기본값·기억(SessionStore v6 왕복·v1~v5 하위 호환)·사후 정리 대상·안내 문구, 변환본 정리 풀 제외, 이미 최적화된 원본 매칭 정확도, 생존 형제 보호·regroup 보존·과거 보호 그룹 정리 후보 0장·직접 남김 해제.
 
 ---
 

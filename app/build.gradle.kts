@@ -12,8 +12,8 @@ android {
         applicationId = "com.bestphoto.cleaner"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.8.3"
+        versionCode = 16
+        versionName = "1.8.4"
         vectorDrawables {
             useSupportLibrary = true
         }

@@ -1870,6 +1870,233 @@ object SelfCheck {
             )
         }
 
+        // 60) ♻️ v1.8.4 JPG 원본 휴지통 기본값·기억(SessionStore v6)·사후 정리 대상·안내 문구
+        run {
+            val defaultsOk = !JpgOptimizeRules.defaultTrashOriginals(29) &&
+                JpgOptimizeRules.defaultTrashOriginals(30) && JpgOptimizeRules.defaultTrashOriginals(34)
+            val resolveOk = JpgOptimizeRules.resolveTrashOriginals(null, 30) &&
+                !JpgOptimizeRules.resolveTrashOriginals(null, 29) &&
+                !JpgOptimizeRules.resolveTrashOriginals(false, 34) &&
+                JpgOptimizeRules.resolveTrashOriginals(true, 29)
+            val res = listOf(
+                JpgItemResult(1L, "ok.jpg", JpgItemStatus.CONVERTED, 4_000_000L, 1_200_000L, "ok_opt.jpg"),
+                JpgItemResult(2L, "big.jpg", JpgItemStatus.CONVERTED, 100L, 120L, "big_opt.jpg"),
+                JpgItemResult(3L, "skip.jpg", JpgItemStatus.SKIPPED, 900_000L),
+                JpgItemResult(4L, "fail.jpg", JpgItemStatus.FAILED, 900_000L),
+                JpgItemResult(5L, "gone.jpg", JpgItemStatus.CONVERTED, 3_000_000L, 1_000_000L, "gone_opt.jpg"),
+                JpgItemResult(6L, "ok2.jpg", JpgItemStatus.CONVERTED, 2_000_000L, 500_000L, "ok2_opt.jpg")
+            )
+            val existing = setOf(1L, 2L, 3L, 4L, 6L)
+            val pendNull = JpgOptimizeRules.pendingTrashOriginals(res, existing, null) == listOf(1L, 6L)
+            val pendFalse = JpgOptimizeRules.pendingTrashOriginals(res, existing, false) == listOf(1L, 6L)
+            val pendTrue = JpgOptimizeRules.pendingTrashOriginals(res, existing, true).isEmpty()
+            val notice = JpgOptimizeRules.trashHonestNotice()
+            val noticeOk = notice.contains("30일 휴지통") && notice.contains("30일 뒤") &&
+                notice.contains("삼성 갤러리") && notice.contains("비우기")
+            val s = PersistedSession(keptIds = listOf(11L, 99L), reviewedKeepIds = listOf(11L, 12L), jpgTrashOriginals = false)
+            val enc = SessionStore.encode(s)
+            val back = SessionStore.parse(enc)
+            val roundOk = back != null && back.version == 6 && back.keptIds == listOf(11L, 99L) &&
+                back.reviewedKeepIds == listOf(11L, 12L) && back.jpgTrashOriginals == false
+            val nullTrash = SessionStore.parse(SessionStore.encode(PersistedSession()))?.jpgTrashOriginals == null
+            var compatOk = true
+            for (v in 1..5) {
+                val o = org.json.JSONObject(enc)
+                o.put("v", v)
+                o.remove("reviewedKeepIds")
+                o.remove("jpgTrashOriginals")
+                val old = SessionStore.parse(o.toString())
+                compatOk = compatOk && old != null && old.version == v && old.keptIds == listOf(11L, 99L) &&
+                    old.reviewedKeepIds.isEmpty() && old.jpgTrashOriginals == null
+            }
+            val ok = defaultsOk && resolveOk && pendNull && pendFalse && pendTrue && noticeOk && roundOk && nullTrash && compatOk
+            results.add(
+                Result(
+                    "♻️ JPG 원본 휴지통 기본값(API30+ ON/<30 OFF)·기억(SessionStore v6)·사후 정리 대상·안내 문구(v1.8.4)",
+                    ok,
+                    "기본값 29→${JpgOptimizeRules.defaultTrashOriginals(29)}·30→${JpgOptimizeRules.defaultTrashOriginals(30)}·34→${JpgOptimizeRules.defaultTrashOriginals(34)} · " +
+                        "저장값 없음→API30 ${JpgOptimizeRules.resolveTrashOriginals(null, 30)}/API29 ${JpgOptimizeRules.resolveTrashOriginals(null, 29)} · " +
+                        "사후 정리 대상(승인전)=${JpgOptimizeRules.pendingTrashOriginals(res, existing, null)}(기본2·더큰/건너뜀/실패/없는사진 제외)·승인후=${JpgOptimizeRules.pendingTrashOriginals(res, existing, true)} · " +
+                        "v6 왕복 kept=${back?.keptIds}/reviewed=${back?.reviewedKeepIds}/trash=${back?.jpgTrashOriginals}=$roundOk · v1~v5 하위호환=$compatOk · 안내='${notice.take(24)}…'"
+                )
+            )
+        }
+
+        // 61) 🛡 v1.8.4 변환본(최적화_JPG)은 정리 그룹·나들이 세션·빠진 사진 풀에서 제외
+        run {
+            val t = 1_800_000_000_000L
+            fun gp(id: Long, name: String, bucket: String, sizeMb: Long, date: Long = t, mime: String = "image/jpeg") = GalleryPhoto(
+                id = id, uri = Uri.parse("content://test/o$id"), displayName = name, dateTakenMs = date,
+                dateModifiedMs = date, bucketId = bucket, bucketName = bucket, width = 4000, height = 3000,
+                sizeBytes = sizeMb * JpgOptimizeRules.MB, mimeType = mime
+            )
+            val copy = gp(10L, "IMG_0001_opt.jpg", JpgOptimizeRules.OPTIMIZED_FOLDER, 1L)
+            val copySpace = gp(11L, "IMG_0002_opt.jpg", " ${JpgOptimizeRules.OPTIMIZED_FOLDER} ", 1L)
+            val orig = gp(1L, "IMG_0001.jpg", "Camera", 3L)
+            val other = gp(2L, "IMG_0002.jpg", "Camera", 2L, t + 5_000L)
+            val okCopy = JpgOptimizeRules.isOptimizedCopy(copy) && JpgOptimizeRules.isOptimizedCopy(copySpace) && !JpgOptimizeRules.isOptimizedCopy(orig)
+            val pool = JpgOptimizeRules.cleanupPool(listOf(copy, orig, other, copySpace))
+            val poolOk = pool.map { it.id } == listOf(1L, 2L)
+            val items = pool.map { ClusteredPhoto(it, it.dateTakenMs, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL)) }
+            val sessions = OutingSessions.group(items, { it.timeMs }, { it.features.lat }, { it.features.lon }, OutingStrength.RELAXED)
+            val sessionIds = sessions.flatMap { s -> s.items.map { it.item.id } }.toSet()
+            val sessionOk = 10L !in sessionIds && 11L !in sessionIds && sessionIds == setOf(1L, 2L)
+            val missing = MissingPhotos.classify(
+                visiblePhotos = listOf(copy, orig, other),
+                excludedFolderPhotos = listOf(copySpace),
+                groupedIds = setOf(2L),
+                analyzed = true
+            )
+            val missOk = missing.map { it.photo.id } == listOf(1L)
+            val pre = MissingPhotos.classify(visiblePhotos = listOf(copy, orig), analyzed = false)
+            val preOk = pre.map { it.photo.id } == listOf(1L)
+            val scope = MissingPhotos.scopeExcluded(
+                allPhotos = listOf(copy, orig, copySpace),
+                excludedBuckets = setOf(" ${JpgOptimizeRules.OPTIMIZED_FOLDER} "),
+                albumId = null, periodDays = 0, yearFilter = null, nowMs = t + 1_000L
+            )
+            val scopeOk = scope.isEmpty()
+            val ok = okCopy && poolOk && sessionOk && missOk && preOk && scopeOk
+            results.add(
+                Result(
+                    "🛡 변환본(최적화_JPG)은 나들이 세션·빠진 사진·제외 풀에서 자동 제외(v1.8.4)",
+                    ok,
+                    "isOptimizedCopy(vs 원본)=$okCopy · 정리 풀=${pool.map { it.id }} · 세션 포함 id=$sessionIds · " +
+                        "빠진 사진 분류=${missing.map { it.photo.id }}(분석 전 ${pre.map { it.photo.id }}, 제외 폴더 ${scope.map { it.id }})"
+                )
+            )
+        }
+
+        // 62) 🔎 v1.8.4 이미 최적화된 원본 찾기 — stem·날짜 2초·더 큰 원본만·같은 폴더/즐겨찾기 보호
+        run {
+            val t = 1_800_000_000_000L
+            val day = 86_400_000L
+            fun gp(id: Long, name: String, bucket: String, sizeMb: Long, date: Long = t, mime: String = "image/jpeg") = GalleryPhoto(
+                id = id, uri = Uri.parse("content://test/a$id"), displayName = name, dateTakenMs = date,
+                dateModifiedMs = date, bucketId = bucket, bucketName = bucket, width = 4000, height = 3000,
+                sizeBytes = (sizeMb * JpgOptimizeRules.MB).toLong(), mimeType = mime
+            )
+            val opt = JpgOptimizeRules.OPTIMIZED_FOLDER
+            val orig1 = gp(1L, "IMG_0001.jpg", "Camera", 3L)
+            val copy1 = gp(101L, "IMG_0001_opt.jpg", opt, 1L)
+            val copy1b = gp(110L, "IMG_0001_opt_2.jpg", opt, 2L)
+            val orig2 = gp(2L, "IMG_0002.JPG", "DCIM", 4L, t + 1_500L)
+            val copy2 = gp(102L, "IMG_0002_opt_2.jpg", opt, 1L)
+            val orig3Far = gp(3L, "IMG_0003.jpg", "Camera", 5L, t + 10 * day)
+            val copy3 = gp(103L, "IMG_0003_opt.jpg", opt, 2L)
+            val orig4Small = gp(4L, "IMG_0004.jpg", "Camera", 1L)
+            val copy4 = gp(104L, "IMG_0004_opt.jpg", opt, 1L) // 같은 용량 → 엄격히 더 크지 않아 제외
+            val orig5Fav = gp(5L, "IMG_0005.jpg", "Camera", 3L)
+            val copy5 = gp(105L, "IMG_0005_opt.jpg", opt, 1L)
+            val orig6NoDate = gp(6L, "IMG_0006.jpg", "Camera", 3L, 0L)
+            val copy6 = gp(106L, "IMG_0006_opt.jpg", opt, 1L)
+            val orig7Same = gp(7L, "IMG_0007.jpg", opt, 3L)
+            val copy7 = gp(107L, "IMG_0007_opt.jpg", opt, 1L)
+            val orig8Boundary = gp(8L, "IMG_0008.jpg", "Camera", 3L, t + 2_001L)
+            val copy8 = gp(108L, "IMG_0008_opt.jpg", opt, 1L)
+            val orig9NoSuffix = gp(9L, "IMG_0009.jpg", "Camera", 3L)
+            val copy9 = gp(109L, "IMG_0009.jpg", opt, 1L)
+            val all = listOf(orig1, copy1, copy1b, orig2, copy2, orig3Far, copy3, orig4Small, copy4, orig5Fav, copy5, orig6NoDate, copy6, orig7Same, copy7, orig8Boundary, copy8, orig9NoSuffix, copy9)
+            val fav = setOf(5L)
+            val pairs = JpgOptimizeRules.findAlreadyOptimizedOriginals(all, fav, protectFavorites = true)
+            val ids = pairs.map { it.original.id }.toSet()
+            val okSet = ids == setOf(1L, 2L, 6L)
+            val pair1 = pairs.firstOrNull { it.original.id == 1L }
+            val pair2 = pairs.firstOrNull { it.original.id == 2L }
+            val pair6 = pairs.firstOrNull { it.original.id == 6L }
+            val pickOk = pair1?.copy?.id == 101L && pair1.savedBytes == 2L * JpgOptimizeRules.MB && pair1.dateDiffMs == 0L &&
+                pair2?.copy?.id == 102L && pair2.savedBytes == 3L * JpgOptimizeRules.MB && pair2.dateDiffMs == 1_500L &&
+                pair6?.copy?.id == 106L && pair6.dateDiffMs == null && pairs.none { it.copy.id == 110L }
+            val openFav = JpgOptimizeRules.findAlreadyOptimizedOriginals(all, fav, protectFavorites = false).map { it.original.id }.toSet()
+            val favOk = openFav == setOf(1L, 2L, 5L, 6L)
+            val stemOk = JpgOptimizeRules.optimizedBaseStem("IMG_0002_opt_2.jpg") == "img_0002" &&
+                JpgOptimizeRules.optimizedBaseStem("IMG_0001_OPT.JPG") == "img_0001" &&
+                JpgOptimizeRules.optimizedBaseStem("IMG_0001.jpg") == null &&
+                JpgOptimizeRules.plainStem("IMG_0002.JPG") == "img_0002"
+            val ok = okSet && pickOk && favOk && stemOk
+            results.add(
+                Result(
+                    "🔎 이미 최적화된 원본 찾기: _opt/_opt_2·촬영시각 2초·더 큰 원본만·같은 폴더/즐겨찾기 보호(v1.8.4)",
+                    ok,
+                    "짝 원본=${ids.sorted()}(다른 날짜 3·같은 용량 4·같은 폴더 7·2.001초 8·_opt 아님 9·즐겨찾기 5 제외) · " +
+                        "1→copy ${pair1?.copy?.id}(절감 ${pair1?.savedBytes?.div(JpgOptimizeRules.MB)}MB·차이 ${pair1?.dateDiffMs}ms) · " +
+                        "2→copy ${pair2?.copy?.id}(차이 ${pair2?.dateDiffMs}ms) · 6(날짜 없음)→copy ${pair6?.copy?.id} 차이 ${pair6?.dateDiffMs} · " +
+                        "즐겨찾기 보호 해제→${openFav.sorted()} · stem=$stemOk"
+                )
+            )
+        }
+
+        // 63) 🛡 v1.8.4 삭제 후 생존 형제 보호·regroup 보존·과거 보호 그룹 정리 대상 0·직접 남김 해제
+        run {
+            val groups = listOf(setOf(1L, 2L, 3L, 4L), setOf(5L, 6L), setOf(7L))
+            val siblings = ReviewHistoryRules.survivingSiblings(listOf(1L, 2L, 5L, 7L), groups, setOf(3L, 4L, 6L, 7L, 9L))
+            val sibOk = siblings == setOf(3L, 4L, 6L)
+            val after = ReviewHistoryRules.afterFinishDelete(
+                keptIds = setOf(1L, 9L), reviewedKeepIds = setOf(1L), deletedIds = listOf(1L, 2L, 5L),
+                groupPhotoIds = groups, remainingIds = setOf(3L, 4L, 6L, 7L, 9L)
+            )
+            val delOk = after.keptIds == setOf(3L, 4L, 6L, 9L) && after.reviewedKeepIds == setOf(3L, 4L, 6L)
+            val ex = setOf(3L, 4L, 6L, 7L, 9L, 10L)
+            val d1 = ReviewHistoryRules.keptAfterRegroup(
+                currentKeptIds = emptySet(), reviewedKeepIds = setOf(10L), favoriteIds = setOf(9L),
+                existingIds = ex, defaultKeptIds = setOf(3L), pendingRestoreKept = setOf(4L, 99L),
+                keptCustomized = false, analysisDoneBefore = false
+            )
+            val pendingOk = d1.keptIds == setOf(4L, 9L, 10L) && d1.pendingApplied
+            val d2 = ReviewHistoryRules.keptAfterRegroup(
+                currentKeptIds = setOf(4L, 77L), reviewedKeepIds = setOf(10L), favoriteIds = setOf(9L),
+                existingIds = ex, defaultKeptIds = setOf(3L), pendingRestoreKept = null,
+                keptCustomized = false, analysisDoneBefore = true
+            )
+            val doneOk = d2.keptIds == setOf(4L, 9L, 10L) && !d2.pendingApplied
+            val d3 = ReviewHistoryRules.keptAfterRegroup(
+                currentKeptIds = setOf(4L, 77L), reviewedKeepIds = setOf(10L), favoriteIds = emptySet(),
+                existingIds = ex, defaultKeptIds = setOf(3L), pendingRestoreKept = null,
+                keptCustomized = true, analysisDoneBefore = false
+            )
+            val customOk = d3.keptIds == setOf(4L, 10L)
+            val d4 = ReviewHistoryRules.keptAfterRegroup(
+                currentKeptIds = setOf(4L), reviewedKeepIds = setOf(10L), favoriteIds = setOf(9L),
+                existingIds = ex, defaultKeptIds = setOf(3L), pendingRestoreKept = null,
+                keptCustomized = false, analysisDoneBefore = false
+            )
+            val freshOk = d4.keptIds == setOf(3L, 9L, 10L)
+            val t = 1_800_000_000_000L
+            val sessCl = (1..5).map { i ->
+                val p = GalleryPhoto(
+                    id = i.toLong(), uri = Uri.parse("content://test/r$i"), displayName = "S$i.jpg",
+                    dateTakenMs = t + i * 1_000L, dateModifiedMs = t + i * 1_000L,
+                    bucketId = "Camera", bucketName = "Camera", width = 4000, height = 3000,
+                    sizeBytes = 1_000L, mimeType = "image/jpeg"
+                )
+                ClusteredPhoto(p, p.dateTakenMs, baseFeatures(dHash = 0x0F0F0F0F0F0F0F0FL))
+            }
+            val sessions = OutingSessions.group(sessCl, { it.timeMs }, { it.features.lat }, { it.features.lon }, OutingStrength.RELAXED)
+            val sessOk = sessions.size == 1 && sessions[0].size == 5 && OutingSessions.pickCount(PickCountPref.AUTO, 5) == 1
+            val sessionIds = (1L..5L).toList()
+            val keptAll = ReviewHistoryRules.withReviewedKeep(setOf(1L), setOf(1L, 2L, 3L, 4L, 5L), emptySet(), sessionIds.toSet())
+            val zeroOk = ReviewHistoryRules.cleanupCandidateCount(sessionIds, keptAll, emptySet()) == 0
+            val partialKept = ReviewHistoryRules.withReviewedKeep(setOf(1L), setOf(3L, 4L), emptySet(), sessionIds.toSet())
+            val partialOk = ReviewHistoryRules.cleanupCandidateCount(sessionIds, partialKept, emptySet()) == 2
+            val manualOff = ReviewHistoryRules.withManualKeep(setOf(1L, 2L), listOf(2L), false) == setOf(1L)
+            val manualOn = ReviewHistoryRules.withManualKeep(setOf(1L), listOf(2L), true) == setOf(1L, 2L)
+            val groupKeep = ReviewHistoryRules.withGroupKeep(setOf(1L, 2L, 3L), setOf(1L, 2L, 3L), setOf(1L)) == setOf(1L)
+            val recompute = ReviewHistoryRules.keptForRecompute(setOf(1L, 2L, 3L), setOf(2L), setOf(3L)) == setOf(2L, 3L)
+            val ok = sibOk && delOk && pendingOk && doneOk && customOk && freshOk && sessOk && zeroOk && partialOk &&
+                manualOff && manualOn && groupKeep && recompute
+            results.add(
+                Result(
+                    "🛡 삭제 후 생존 형제 보호·regroup 보존(그룹 밖·analysisDone·keptCustomized=false)·과거 보호 그룹 정리 대상 0·남김 해제(v1.8.4)",
+                    ok,
+                    "생존 형제=${siblings.sorted()} · 삭제 후 kept=${after.keptIds.sorted()}/reviewed=${after.reviewedKeepIds.sorted()} · " +
+                        "pending(그룹 밖 4·없는 99)=${d1.keptIds.sorted()}/적용=${d1.pendingApplied} · " +
+                        "analysisDone&미커스텀=${d2.keptIds.sorted()} · 커스텀=${d3.keptIds.sorted()} · 새 추천=${d4.keptIds.sorted()} · " +
+                        "5장 세션 추천 ${OutingSessions.pickCount(PickCountPref.AUTO, 5)}장·과거 보호만→정리 후보 ${ReviewHistoryRules.cleanupCandidateCount(sessionIds, keptAll, emptySet())}장 " +
+                        "(일부 보호→${ReviewHistoryRules.cleanupCandidateCount(sessionIds, partialKept, emptySet())}장) · 남김해제/추가=$manualOff/$manualOn · 재추천 시 kept=${ReviewHistoryRules.keptForRecompute(setOf(1L, 2L, 3L), setOf(2L), setOf(3L)).sorted()}"
+                )
+            )
+        }
+
         return results
     }
 

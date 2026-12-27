@@ -47,6 +47,7 @@ object MissingPhotos {
         val cutoff = if (periodDays > 0) nowMs - periodDays * 86_400_000L else 0L
         return YearAlbumExporter.filterByYear(allPhotos, yearFilter).filter { p ->
             p.bucketName in excludedBuckets &&
+                !JpgOptimizeRules.isOptimizedCopy(p) &&
                 (albumId == null || p.bucketId == albumId) &&
                 (cutoff == 0L || p.dateTakenMs >= cutoff)
         }
@@ -69,22 +70,25 @@ object MissingPhotos {
         manualQueueIds: Set<Long> = emptySet(),
         analyzed: Boolean
     ): List<MissingItem> {
+        // 🛡 v1.8.4 변환본(Pictures/최적화_JPG/*_opt.jpg)은 빠진 사진(정리 대상 풀)에서 자동 제외
+        val visible = visiblePhotos.filterNot { JpgOptimizeRules.isOptimizedCopy(it) }
+        val excluded = excludedFolderPhotos.filterNot { JpgOptimizeRules.isOptimizedCopy(it) }
         val out = ArrayList<MissingItem>()
         if (!analyzed) {
-            for (p in visiblePhotos) {
+            for (p in visible) {
                 out.add(MissingItem(p, MissingReason.NOT_ANALYZED, p.id in manualQueueIds))
             }
-            for (p in excludedFolderPhotos) {
+            for (p in excluded) {
                 out.add(MissingItem(p, MissingReason.EXCLUDED_FOLDER, p.id in manualQueueIds))
             }
             return sort(out)
         }
-        for (p in visiblePhotos) {
+        for (p in visible) {
             if (p.id in groupedIds) continue
             val reason = if (p.id in ungroupedIds) MissingReason.UNGROUPED else MissingReason.NO_GROUP
             out.add(MissingItem(p, reason, p.id in manualQueueIds))
         }
-        for (p in excludedFolderPhotos) {
+        for (p in excluded) {
             out.add(MissingItem(p, MissingReason.EXCLUDED_FOLDER, p.id in manualQueueIds))
         }
         return sort(out)
