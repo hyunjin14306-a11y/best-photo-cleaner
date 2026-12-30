@@ -14,8 +14,8 @@ import java.nio.charset.StandardCharsets
  * - 분석 진행/완료 여부 (앱을 나가도 분석을 이어서 재개하기 위함)
  */
 data class PersistedSession(
-    /** 저장 형식 버전 (v1 = v1.4.1 이전, v2 = v1.5.0, v3 = v1.6.0, v4 = v1.7.0 — 장르·취향 학습 추가, v5 = v1.8.0 — 수동 정리 큐·동영상 정렬 추가, v6 = v1.8.4 — 검토 완료 보호·JPG 원본 휴지통 설정 추가, v1.8.5 — v6 그대로 + explicitDropIds 선택 필드) */
-    val version: Int = 6,
+    /** 저장 형식 버전 (v1 = v1.4.1 이전, v2 = v1.5.0, v3 = v1.6.0, v4 = v1.7.0 — 장르·취향 학습 추가, v5 = v1.8.0 — 수동 정리 큐·동영상 정렬 추가, v6 = v1.8.4 — 검토 완료 보호·JPG 원본 휴지통 설정 추가, v7 = v1.8.9 — 나들이 세션 강도 기본값 정밀화) */
+    val version: Int = 7,
     val tab: String = "MEMORY",
     val mode: String = "person",
     val sensitivity: String = "normal",
@@ -42,8 +42,8 @@ data class PersistedSession(
     val timelineUnit: String = "day",
     /** v1.6.0 스마트 묶기 모드: outing / precise (기본 outing = 🎈 나들이·장소 세션) */
     val groupingMode: String = "outing",
-    /** v1.6.0 나들이 세션 강도: relaxed / normal */
-    val outingStrength: String = "relaxed",
+    /** v1.6.0 나들이 세션 강도: strict / normal / relaxed (v1.8.9 기본값 normal) */
+    val outingStrength: String = "normal",
     /** v1.6.0 세션당 추천 컷 수: auto / one / three / five */
     val pickPref: String = "auto",
     /** 🎨 v1.7.0 장르별 가중치 프리셋: auto / baby / travel / event */
@@ -94,7 +94,7 @@ class SessionStore(context: Context) {
 
     companion object {
         const val FILE_NAME = "photo_session.json"
-        private const val FORMAT_VERSION = 6
+        private const val FORMAT_VERSION = 7
         private const val OLDEST_SUPPORTED = 1
 
         private fun longArray(ids: Collection<Long>): JSONArray {
@@ -156,6 +156,10 @@ class SessionStore(context: Context) {
             }
         }
 
+        /** v6 이하 저장본의 'relaxed'는 옛 기본값(1.5km·2시간)이므로 v1.8.9 NORMAL로 1회 이전한다 */
+        fun migrateOutingStrength(version: Int, raw: String): String =
+            if (version < 7 && raw == "relaxed") "normal" else raw
+
         private fun parseTaste(o: JSONObject?): TasteProfile {
             if (o == null) return TasteProfile()
             fun floats(name: String): List<Float> {
@@ -201,7 +205,12 @@ class SessionStore(context: Context) {
                     }.getOrDefault(emptyList()),
                     timelineUnit = o.optString("timelineUnit", "day").takeIf { it.isNotEmpty() } ?: "day",
                     groupingMode = o.optString("groupingMode", "outing").takeIf { it.isNotEmpty() } ?: "outing",
-                    outingStrength = o.optString("outingStrength", "relaxed").takeIf { it.isNotEmpty() } ?: "relaxed",
+                    // 🎈 v1.8.9 SessionStore v7 — v6 이하에서 'relaxed'(당시 기본값 1.5km·2시간)는
+                    // 새 기본값 NORMAL(500m·40분)로 한 번만 정밀화한다. v7부터는 사용자가 고른 값을 그대로 유지.
+                    outingStrength = migrateOutingStrength(
+                        v,
+                        o.optString("outingStrength", "normal").takeIf { it.isNotEmpty() } ?: "normal"
+                    ),
                     pickPref = o.optString("pickPref", "auto").takeIf { it.isNotEmpty() } ?: "auto",
                     photoGenre = o.optString("photoGenre", "auto").takeIf { it.isNotEmpty() } ?: "auto",
                     tasteProfile = parseTaste(o.optJSONObject("taste")),

@@ -7,7 +7,35 @@
 - Google ML Kit Face Detection (번들 모델 · 오프라인)
 - 100% 온디바이스 · **네트워크 권한 없음**
 
-> **현재 버전: v1.8.8 (versionCode 20)** — 🛡 전수 재점검·교차 탭 누수 수정: ① 상단 제목 옆 **`v1.8.8` 버전 배지**(`BuildConfig.VERSION_NAME`, 하드코딩 없음) ② 타임라인 스와이프 '정리'가 메모리 탭 `explicitDropIds`에 새어 들어가 추천 컷 보호를 풀던 누수 수정 ③ 삭제 후 생존 형제 보호가 명시적 정리 대상(`explicitDropIds`)과 겹치던 모순 수정 ④ `formatBytes`·`formatSaved` 전부 숫자·단위 사이 NBSP 원천 적용 ⑤ 고유 파일명 `best-photo-cleaner-v1.8.8.apk` 병행 배포(다운로드 캐시 방지) · 자가 점검 75항목 PASS · 서명·권한·R8 설정 동일
+> **현재 버전: v1.8.9 (versionCode 21)** — 🎈 장소별·시간별 정밀 분리: ① **촬영 출처 분리** — 카메라 사진 / 화면 캡처(`Screenshots`·`Screenshot_*`) / 앱·다운로드 이미지를 절대 한 세션에 섞지 않는다 ② **GPS 있는 사진과 GPS 없는 사진 혼합 금지** ③ 강도 3단계 **`🎯 꼼꼼(300m·20분)` / `🎈 보통(500m·40분)`(새 기본값) / `🎈 느슨하게(1km·90분)`** + 직전 GPS 사진과의 거리까지 검사(원 반대편 점프 차단) ④ GPS 없는 사진은 강도별 더 짧은 간격(15/20/30분·총 40/60/90분)과 **5분 이상 갭 + 배경 극단 장면 전환** 분리(1~2분 연사는 유지) ⑤ 세션 제목 `📍 장소 · 시간` / `🕒 … (위치 없음)` / `📱 화면 캡처 · …` ⑥ 요약 카드 **위치 권한 상태 1줄 배지 + `📍 위치 허용` 버튼**, EXIF GPS 읽기 원본 URI 실패 시 일반 URI 폴백 ⑦ `SessionStore` v7(저장된 옛 `relaxed` 1회 → `normal` 정밀화, 하위 호환) · 자가 점검 **81항목 PASS** · 완전 오프라인 유지 · 서명·R8 설정 동일 · 고유 파일명 `best-photo-cleaner-v1.8.9.apk` 병행 배포
+
+---
+
+## 🎈 v1.8.9 — 장소별·시간별 정밀 분리 (카메라·화면 캡처 혼합 방지 · GPS 보강 점검)
+
+### 왜 자전거 셀카·회전목마·Strava 기록 캡처가 한 세션에 묶였나 (근본 원인)
+사용자 실기기 캡처(v1.8.8): 같은 날 **잔디밭 그란폰도 메달 셀카 2장 + 딸 회전목마 사진 2장 + Strava 기록 화면 캡처 2장**이 모두 하나의 나들이 세션 '정리 후보 6장'으로 묶임.
+1. `data/PhotoModels.kt` `OutingStrength.RELAXED`(당시 기본값) — `maxDistanceMeters = 1_500`(반경 1.5km) · `maxGapMs = 2시간` · `noGpsMaxGapMs = 45분` · `noGpsMaxTotalMs = 2시간`으로 너무 넓었다.
+2. `analysis/OutingSessions.kt` `fits()`의 `else` 분기 — 세션 시작 사진에 GPS가 있어도 다음 사진(스크린샷·GPS 없는 회전목마 등)에 GPS가 없으면 거리 검사 없이 시간 조건(45분·총 2시간)만으로 같은 세션에 넣었다 → **카메라 사진과 GPS 없는 스크린샷이 한 세션에 섞임**.
+3. `OutingSessions.group()`이 `bucketName`/파일명(촬영 출처)을 아예 받지 않아 **카메라와 화면 캡처를 구분할 수 없었다**.
+4. 거리 검사를 세션 시작점(anchor)에만 해서, 직전 GPS 사진과 멀리 점프하는 이동을 막지 못했고 GPS 없는 사진끼리는 다른 장소라도 45분 간격·2시간 이내면 시간만으로 합쳐졌다.
+5. 세션 제목이 GPS 없는 사진을 모두 '나들이'로 표기해 화면 캡처·위치 없음 여부가 드러나지 않았다.
+
+### 수정 내용
+1. **촬영 출처 분리 (규칙 A)** — 새 `analysis/PhotoSourceRules.kt`: `Camera`(DCIM/Camera 등) → `camera`, `Screenshots` 폴더 또는 `Screenshot_*`/`screen_shot`/`스크린샷` 파일명 → `screenshot`, 그 밖의 앱·다운로드 폴더(`Download`·`KakaoTalk` 등) → `app:<폴더>` 별도 출처. 같은 출처끼리만 한 세션으로 묶는다. `OutingSessions.group(..., sourceOf = { "" }, sceneOf = { null })` 기본 파라미터로 기존 호출부 하위 호환.
+2. **GPS 유무 혼합 금지 (규칙 B)** — GPS 있는 사진과 GPS 없는 사진은 절대 한 세션에 섞지 않는다. 출처와 GPS 유무가 같은 사진끼리 먼저 나눠 묶으므로, 중간에 끼어든 스크린샷 하나 때문에 카메라 세션이 조각나지 않는다.
+3. **강도 3단계 + 거리·시간 정밀화 (규칙 C)** — `STRICT`(🎯 꼼꼼 300m·20분, GPS 없음 15분/40분, 최대 150장) / `NORMAL`(🎈 보통 500m·40분, GPS 없음 20분/60분, 최대 200장 · **v1.8.9 새 기본값**) / `RELAXED`(🎈 느슨하게 1km·90분, GPS 없음 30분/90분, 최대 300장). GPS 사진끼리는 세션 시작점과 **직전 GPS 사진** 모두 `maxDistanceMeters` 이내여야 한다(앵커 원 안 반대편 점프 차단).
+4. **GPS 없는 사진 장면 전환 분리** — 5분 이상 갭에서 4×4 색상 격자 차이 ≥ 0.20 또는 64-bit dHash 해밍 ≥ 28이면 다른 장소/장면으로 분리. 1~2분 연사는 장면이 달라도 나누지 않는다.
+5. **세션 제목 표기** — GPS 있음 `📍 경기 과천시 부근 · 10:15~12:20 (84장)` / GPS 없음 `🕒 12월 30일 오전 · 10:15~10:35 (위치 없음 · 42장)` / 화면 캡처 `📱 화면 캡처 · 12월 30일 오후 · 13:40~13:45 (4장)` / 앱 저장 `🗂 앱 저장 이미지 · …`.
+6. **위치 권한 상태 배지** — ✨ 추천 탭 요약 카드에 `📍 위치 기준 분리 켜짐` / `📍 위치 권한 꺼짐 → 시간·장면으로만 분리 중` / `📍 사진 촬영 위치(GPS) 확인 중…` 1줄 표시. 꺼져 있으면 작은 `📍 위치 허용` 버튼(OS 권한 팝업, '다시 묻지 않음'이면 앱 권한 설정 화면으로 안내).
+7. **GPS 보강 점검** — `PhotoAnalyzer.readLocationBlocking`이 `MediaStore.setRequireOriginal(uri)` 실패·읽기 실패 시 일반 `uri`로 한 번 더 시도하도록 폴백 추가. `enrichGpsIfPermitted`는 캐시의 `lat == null` 사진 중 미시도 사진을 모두 읽고, 새 GPS가 1장이라도 채워지면 `regroup()`을 1회 실행(기존 동작 확인) · `FeatureCacheStore`의 lat/lon 직렬화·R8(JSON 리터럴 키) 안전 확인.
+8. **`SessionStore` v7** — v6 이하에서 저장된 `relaxed`(당시 기본값 1.5km·2시간)는 한 번만 `normal`로 정밀화, v7부터는 사용자가 고른 강도를 그대로 유지. `PersistedSession` 기본값 version 7 · outingStrength `normal`.
+9. **기존 안전 장치 100% 유지** — v1.8.8 수정(타임라인 스와이프 누수 차단·`afterFinishDelete` 모순 제거·NBSP·버전 배지 `v1.8.9`·`keptAfterRegroupV2`·`explicitDropIds`·`🧪 자가 점검`), 완전 오프라인(`INTERNET`·`ACCESS_NETWORK_STATE` 0개, `allowBackup="false"`, ML Kit 오프라인 모델 16종).
+
+### ✅ 검증
+- **🧪 자가 점검 81항목 PASS** (기존 75 + 신규 6: 76 사용자 재현 3묶음 분리 / 77 출처 분류·GPS 혼합 금지 / 78 장소·시간 경계·직전 GPS 거리 / 79 GPS 없는 간격·장면 전환 / 80 과분리 방지 / 81 강도 표·SessionStore v7·제목·BuildConfig v1.8.9).
+- 강도 기준이 바뀐 기존 항목(40·41·43·60·71)의 기대값만 v1.8.9 기준으로 갱신.
+- `package='com.bestphoto.cleaner'` · `versionCode=21` · `versionName='1.8.9'` · 서명 SHA-256 `c5cb25c82fb71bf047dea7bfd81391f6e7d0b4bd6f1e4c3e7c2d284a0a76f8d4`(동일 키 · 덮어쓰기 업데이트) · `INTERNET`·`ACCESS_NETWORK_STATE` 권한 0개.
 
 ---
 

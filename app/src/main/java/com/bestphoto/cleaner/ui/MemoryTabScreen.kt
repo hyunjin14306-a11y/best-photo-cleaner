@@ -372,6 +372,9 @@ fun MemoryTabContent(
                         keptCount = keptCount,
                         deleteCount = deleteCount,
                         deleteBytes = deleteBytes,
+                        hasLocationPermission = state.hasLocationPermission,
+                        gpsEnriching = state.gpsEnriching,
+                        onRequestLocationPermission = onRequestLocationPermission,
                         onReleaseReviewedKeeps = viewModel::releaseReviewedKeeps
                     )
                 }
@@ -471,7 +474,7 @@ fun MemoryTabContent(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                         Text(
-                                            "📍 같은 날짜 · 같은 장소(GPS 1.5km 이내) · 2시간 이내로 이어진 대량 사진을 한 세션으로 묶고, 밝고 선명하고 귀엽게 나온 베스트 컷을 여러 장 추천해요. 세션 모양·추천 개수는 위 상단 칩에서 바로 바꿔요.",
+                                            "📍 " + state.outingStrength.desc,
                                             fontSize = 12.sp,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             lineHeight = 16.sp
@@ -2272,6 +2275,9 @@ private fun SummaryCard(
     keptCount: Int,
     deleteCount: Int,
     deleteBytes: Long,
+    hasLocationPermission: Boolean = false,
+    gpsEnriching: Boolean = false,
+    onRequestLocationPermission: () -> Unit = {},
     onReleaseReviewedKeeps: () -> Unit = {}
 ) {
     var confirmRelease by remember { mutableStateOf(false) }
@@ -2300,6 +2306,43 @@ private fun SummaryCard(
                 color = MaterialTheme.colorScheme.onSurface,
                 lineHeight = 19.sp
             )
+            // 📍 v1.8.9 위치 권한 상태 1줄 배지 — 꺼져 있으면 바로 '위치 허용' 버튼으로 OS 권한 팝업을 띄운다
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        when {
+                            gpsEnriching -> "📍 사진 촬영 위치(GPS) 확인 중…"
+                            hasLocationPermission -> "📍 위치 기준 분리 켜짐 — 사진 촬영 위치로 장소를 나눠요."
+                            else -> "📍 위치 권한 꺼짐 → 시간·장면으로만 분리 중"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (hasLocationPermission) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!hasLocationPermission && !gpsEnriching) {
+                        OutlinedButton(
+                            onClick = onRequestLocationPermission,
+                            modifier = Modifier.heightIn(min = 40.dp),
+                            shape = RoundedCornerShape(999.dp),
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                "📍 위치 허용",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
             Text(
                 "💛 추억 추천 컷은 그룹마다 가장 귀엽고 추억이 될 만한 컷을 골라 크게 보여 준 거예요. 마음에 안 들면 그룹의 '🙆 모두 남김' 또는 '✋ 직접'으로 바꿀 수 있고, 사진을 눌러 크게 비교한 뒤 '이 사진만 남기기'로 직접 고를 수도 있어요. ⭐ 즐겨찾기 사진은 삭제 대상에서 자동으로 빠져요.",
                 fontSize = 13.sp,

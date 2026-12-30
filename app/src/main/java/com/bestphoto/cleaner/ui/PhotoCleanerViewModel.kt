@@ -29,7 +29,9 @@ import com.bestphoto.cleaner.analysis.PhotoAnalyzer
 import com.bestphoto.cleaner.analysis.PhotoFeatures
 import com.bestphoto.cleaner.analysis.PhotoGrouping
 import com.bestphoto.cleaner.analysis.PhotoScoring
+import com.bestphoto.cleaner.analysis.PhotoScene
 import com.bestphoto.cleaner.analysis.PhotoSessions
+import com.bestphoto.cleaner.analysis.PhotoSourceRules
 import com.bestphoto.cleaner.analysis.ReviewHistoryRules
 import com.bestphoto.cleaner.analysis.SelfCheck
 import com.bestphoto.cleaner.analysis.TasteLearner
@@ -203,8 +205,8 @@ data class UiState(
     val groupBasis: GroupBasis = GroupBasis.TIME_PLACE,
     /** 🎈 v1.6.0 스마트 묶기 모드 (나들이·장소 세션 기본 / 정밀 중복·연사) */
     val groupingMode: GroupingMode = GroupingMode.OUTING,
-    /** 🎈 v1.6.0 나들이 세션 강도 (느슨하게 하루/2시간 · 보통 1시간) */
-    val outingStrength: OutingStrength = OutingStrength.RELAXED,
+    /** 🎈 v1.6.0 나들이 세션 강도 (v1.8.9 기본값: 보통 500m·40분) */
+    val outingStrength: OutingStrength = OutingStrength.NORMAL,
     /** 🎈 v1.6.0 세션당 추천 컷 수 선택 (자동 / 1장 / 3장 / 5장) */
     val pickPref: PickCountPref = PickCountPref.AUTO,
     /** 🎨 v1.7.0 장르별 가중치 프리셋 (자동 / 아기·인물 / 여행·풍경 / 행사·일상) */
@@ -1076,7 +1078,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         ungrouped: Set<Long>,
         basis: GroupBasis = GroupBasis.TIME_PLACE,
         groupingMode: GroupingMode = GroupingMode.OUTING,
-        outingStrength: OutingStrength = OutingStrength.RELAXED,
+        outingStrength: OutingStrength = OutingStrength.NORMAL,
         pickPref: PickCountPref = PickCountPref.AUTO,
         taste: TasteProfile = TasteProfile(),
         genre: PhotoGenre = PhotoGenre.AUTO
@@ -1102,7 +1104,10 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 timeOf = { it.timeMs },
                 latOf = { it.features.lat },
                 lonOf = { it.features.lon },
-                strength = outingStrength
+                strength = outingStrength,
+                // 🎈 v1.8.9 — 카메라 / 화면 캡처 / 앱 저장 이미지를 절대 섞지 않고, 위치 없는 사진은 장면 전환으로도 나눈다
+                sourceOf = { PhotoSourceRules.sourceKeyOf(it.item) },
+                sceneOf = { PhotoScene(it.features.colorGrid, it.features.dHash) }
             )
             val groups = ArrayList<PhotoGroupUi>()
             for (s in sessions) {

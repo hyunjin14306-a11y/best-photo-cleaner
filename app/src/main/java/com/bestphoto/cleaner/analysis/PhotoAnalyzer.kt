@@ -112,25 +112,31 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
                 PackageManager.PERMISSION_GRANTED
             if (!granted) return null
         }
-        return try {
-            val target = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                try {
-                    MediaStore.setRequireOriginal(uri)
-                } catch (_: Throwable) {
-                    uri
-                }
-            } else {
-                uri
+        // v1.8.9 — setRequireOriginal(원본 URI)이 기기·파일 종류에 따라 실패할 수 있어,
+        // 실패하거나 읽을 수 없으면 일반 URI로도 한 번 더 시도한다 (조용한 null 저장 방지)
+        val targets = ArrayList<Uri>(2)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                targets.add(MediaStore.setRequireOriginal(uri))
+            } catch (_: Throwable) {
+                // 아래에서 일반 URI로 시도한다
             }
-            val exif = appContext.contentResolver.openInputStream(target)?.use { stream ->
-                ExifInterface(stream)
-            } ?: return null
-            val out = FloatArray(2)
-            if (!exif.getLatLong(out)) return null
-            PlaceLabeler.sanitize(out[0].toDouble(), out[1].toDouble())
-        } catch (_: Throwable) {
-            null
         }
+        if (targets.none { it == uri }) targets.add(uri)
+        for (target in targets) {
+            try {
+                val exif = appContext.contentResolver.openInputStream(target)?.use { stream ->
+                    ExifInterface(stream)
+                } ?: continue
+                val out = FloatArray(2)
+                if (!exif.getLatLong(out)) continue
+                val loc = PlaceLabeler.sanitize(out[0].toDouble(), out[1].toDouble())
+                if (loc != null) return loc
+            } catch (_: Throwable) {
+                // 다음 대상(일반 URI)으로 시도
+            }
+        }
+        return null
     }
 
     /**

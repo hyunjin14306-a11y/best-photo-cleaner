@@ -102,10 +102,24 @@ fun PhotoCleanerApp(viewModel: PhotoCleanerViewModel = viewModel()) {
     val permission = remember { PhotoCleanerViewModel.requiredMediaPermission() }
     var deniedOnce by rememberSaveable { mutableStateOf(false) }
 
+    var manualLocationRequest by remember { mutableStateOf(false) }
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         viewModel.onLocationPermissionResult(granted)
+        if (!granted && manualLocationRequest) {
+            // 📍 v1.8.9 — 사용자가 '위치 허용'을 눌렀는데 '다시 묻지 않음'으로 거부된 상태면
+            // OS 팝업이 뜨지 않으므로 앱 권한 설정 화면으로 바로 안내한다
+            val act = context.findActivity()
+            if (act != null && !androidx.core.app.ActivityCompat.shouldShowRequestPermissionRationale(
+                    act, Manifest.permission.ACCESS_MEDIA_LOCATION
+                )
+            ) {
+                runCatching { openAppSettings(context) }
+                viewModel.setMessage("📍 위치 권한이 꺼져 있어요. 앱 설정 → 권한 → 위치 정보에서 허용할 수 있어요.")
+            }
+        }
+        manualLocationRequest = false
     }
     // 🎬 v1.8.0 동영상 접근 권한 (Android 13+ READ_MEDIA_VIDEO / 이하 READ_EXTERNAL_STORAGE)
     val videoPermissionLauncher = rememberLauncherForActivityResult(
@@ -204,7 +218,9 @@ fun PhotoCleanerApp(viewModel: PhotoCleanerViewModel = viewModel()) {
             viewModel = viewModel,
             onRequestLocationPermission = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    manualLocationRequest = true
                     runCatching { locationPermissionLauncher.launch(Manifest.permission.ACCESS_MEDIA_LOCATION) }
+                        .onFailure { manualLocationRequest = false }
                 }
             },
             onRequestVideoPermission = {
@@ -223,6 +239,13 @@ private fun openAppSettings(context: Context) {
         Uri.fromParts("package", context.packageName, null)
     ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     context.startActivity(intent)
+}
+
+/** Compose LocalContext(ContextWrapper)에서 Activity 찾기 — 권한 '다시 묻지 않음' 판정용 */
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is android.content.ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 @Composable
