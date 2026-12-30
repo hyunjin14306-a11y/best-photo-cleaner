@@ -17,8 +17,6 @@ package com.bestphoto.cleaner.analysis
  */
 object ReviewHistoryRules {
 
-    data class KeptResult(val keptIds: Set<Long>, val pendingApplied: Boolean)
-
     data class ReviewKeepState(val keptIds: Set<Long>, val reviewedKeepIds: Set<Long>)
 
     /**
@@ -64,50 +62,6 @@ object ReviewHistoryRules {
     /** 그룹 선택(이 사진만 남기기 / 모두 남김 / 추천만 남김) 결과 — 그룹 안 reviewed 를 지우고 남긴 사진을 다시 넣는다 */
     fun withGroupKeep(reviewedKeepIds: Set<Long>, groupPhotoIds: Set<Long>, keptInGroupIds: Set<Long>): Set<Long> =
         (reviewedKeepIds - groupPhotoIds) + keptInGroupIds.filter { it in groupPhotoIds }
-
-    /** 남길 사진 기본값 + 즐겨찾기 + 검토 완료 보호(reviewed) 합집합 (갤러리에 남은 사진만) */
-    fun withReviewedKeep(
-        baseKeptIds: Set<Long>,
-        reviewedKeepIds: Set<Long>,
-        favoriteIds: Set<Long>,
-        existingIds: Set<Long>
-    ): Set<Long> {
-        val out = HashSet<Long>()
-        for (id in baseKeptIds) if (id in existingIds) out.add(id)
-        for (id in reviewedKeepIds) if (id in existingIds) out.add(id)
-        for (id in favoriteIds) if (id in existingIds) out.add(id)
-        return out
-    }
-
-    /**
-     * `regroup()` 직후 남길 사진 집합.
-     * - pendingRestoreKept(저장됐던 keptIds 복원) → 그룹 안이든 밖이든 allPhotos 에 남아 있으면 보존
-     * - keptCustomized → 현재 keptIds 중 갤러리에 남은 것 전부 보존
-     * - analysisDoneBefore(캐시 재확인·삭제 후 재그룹) → keptCustomized 가 false여도 현재 keptIds 보존
-     * - 그 외(첫 분석 / 모드·강도·추천 수·장르 변경으로 재추천) → 새 기본 추천 + 즐겨찾기
-     * 어느 경우든 reviewedKeepIds·favoriteIds 는 항상 보호한다.
-     */
-    fun keptAfterRegroup(
-        currentKeptIds: Set<Long>,
-        reviewedKeepIds: Set<Long>,
-        favoriteIds: Set<Long>,
-        existingIds: Set<Long>,
-        defaultKeptIds: Set<Long>,
-        pendingRestoreKept: Set<Long>?,
-        keptCustomized: Boolean,
-        analysisDoneBefore: Boolean
-    ): KeptResult {
-        val fav = favoriteIds.filterTo(HashSet()) { it in existingIds }
-        val pending = pendingRestoreKept?.let { p -> p.filterTo(HashSet()) { it in existingIds } }
-        val base: Set<Long> = when {
-            pending != null -> pending + fav
-            keptCustomized -> MissingDirectRules.preservedKeptIds(currentKeptIds, existingIds, favoriteIds)
-            analysisDoneBefore -> MissingDirectRules.preservedKeptIds(currentKeptIds, existingIds, favoriteIds)
-            else -> defaultKeptIds.filterTo(HashSet()) { it in existingIds } + fav
-        }
-        val merged = withReviewedKeep(base, reviewedKeepIds, favoriteIds, existingIds)
-        return KeptResult(merged, pending != null)
-    }
 
     /**
      * 모드·강도·추천 수·장르를 바꿔 다시 추천할 때 state 에 남길 keptIds —
@@ -186,22 +140,4 @@ object ReviewHistoryRules {
         droppedPicks.removeAll(favoriteIds)
         return KeptPlan(kept, protectedPicks, droppedPicks)
     }
-
-    /**
-     * 🛡 v1.8.5 — 그룹에 남긴 사진이 하나도 없는지(모두 정리 대상으로 골라진 상태인지).
-     * 이 상태에서는 '💛 추천 컷 N장만 남기고…' 같은 문구를 절대 보여 주지 않고 솔직하게 안내한다.
-     */
-    fun isGroupAllDropped(groupPhotoIds: Collection<Long>, keptIds: Set<Long>, favoriteIds: Set<Long>): Boolean =
-        groupPhotoIds.isNotEmpty() && groupPhotoIds.none { it in keptIds || it in favoriteIds }
-
-    /** 그룹 하나의 정리 후보 장수 — keptIds·즐겨찾기 어디에도 없이 남은 사진만 후보 */
-    fun cleanupCandidateIds(
-        groupPhotoIds: Collection<Long>,
-        keptIds: Set<Long>,
-        favoriteIds: Set<Long>
-    ): List<Long> = groupPhotoIds.filter { it !in keptIds && it !in favoriteIds }
-
-    /** 그룹 하나의 정리 후보 장수 */
-    fun cleanupCandidateCount(groupPhotoIds: Collection<Long>, keptIds: Set<Long>, favoriteIds: Set<Long>): Int =
-        cleanupCandidateIds(groupPhotoIds, keptIds, favoriteIds).size
 }

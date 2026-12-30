@@ -61,7 +61,7 @@ object Timeline {
     private val MONTH_FORMAT = DateTimeFormatter.ofPattern("yyyy.MM", Locale.US)
 
     fun title(date: LocalDate): String = date.format(TITLE_FORMAT)
-    fun monthLabel(date: LocalDate): String = date.format(MONTH_FORMAT)
+    private fun monthLabel(date: LocalDate): String = date.format(MONTH_FORMAT)
 
     fun sortedPhotos(photos: List<GalleryPhoto>): List<GalleryPhoto> =
         photos.sortedWith(

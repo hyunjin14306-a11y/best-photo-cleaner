@@ -7,7 +7,60 @@
 - Google ML Kit Face Detection (번들 모델 · 오프라인)
 - 100% 온디바이스 · **네트워크 권한 없음**
 
-> **현재 버전: v1.8.5 (versionCode 17)** — 🛡 추천(💛) 사진이 정리 대상에 포함되던 선정 버그 근본 수정: 모든 그룹의 추천 컷은 명시적으로 해제하지 않은 한 캐시 재확인·그룹 재편성·v1.8.4 오염 세션 업데이트 직후에도 자동 보호(복구) + '추천 0장·정리 후보 8장'인데 '추천 컷 3장만 남기고…'라던 모순 문구 차단 + 나들이 세션 제목 3줄 꺾임·하단 CTA 잘림 수정 · 자가 점검 71항목 · v1.8.4 기능 전부 유지
+> **현재 버전: v1.8.6 (versionCode 18)** — 🪶 포니테일 경량화(기능 변경 0): R8 코드·리소스 축소로 APK **25.03MB → 15.02MB (−40.0%)**, dex 11.53MB → 2.02MB(클래스 18,307 → 5,884, −67.9%), `PhotoCleanerApp.kt` 8,145줄 → 1,440줄(5개 응집 파일 분리), 죽은 코드 삭제·남김/정리 판정 단일화·바텀시트 5중 복사 통합 · 자가 점검 72항목 · v1.8.5 기능 전부 유지 · 서명·권한 동일
+
+---
+
+## 🪶 v1.8.6 업데이트 (포니테일 경량화 — 기능 변경 0 · R8 코드 축소 · 중복 통합 · 파일 분리)
+
+기능·동작 변경 0으로 코드 무게만 줄였습니다. v1.8.5의 추천 사진 보호 복구(`keptAfterRegroupV2`·`explicitDropIds`·`isRecommendedOnly`·`SummaryCard` 복구 안내), v1.8.4 JPG 원본 휴지통 기억·사후 정리·최적화 원본 찾기·`reviewedKeepIds`, v1.8.3 380ms 롱프레스 패스트 스크롤·빠진 사진 바로 정리, 앱 안 `🧪 자가 점검` 버튼 모두 그대로입니다.
+
+### 전/후 비교
+| 항목 | v1.8.5 (versionCode 17) | v1.8.6 (versionCode 18) | 변화 |
+|---|---:|---:|---:|
+| APK 전체 | 25,028,554 bytes (25.03 MB) | 15,018,726 bytes (15.02 MB) | **−10,009,828 bytes (−40.0%)** |
+| dex (`classes*.dex`, 압축) | 11,525,741 B (6개 덱스) | 2,021,491 B (1개 덱스) | **−82.5%** |
+| dex 클래스 정의 수 | 18,307 | 5,884 | −67.9% |
+| `resources.arsc` + `res/` | 931,582 B | 536,265 B | −42.4% |
+| `libface_detector_v2_jni.so` + `assets/models_bundled/*` (오프라인 얼굴 감지 번들) | 12,396,073 B | 12,370,152 B | 그대로 유지(모델 16종 전부 포함) |
+| `okhttp3/internal/publicsuffix/*` | 41,543 B | 0 B | 제거 |
+| `PhotoCleanerApp.kt` | 8,145줄 (컴포저블 64개) | 1,440줄 | 5개 응집 파일 + 공통 UI/시트 분리 |
+
+### 1. 🪶 R8 코드·리소스 축소 (`app/build.gradle.kts` · `app/proguard-rules.pro`)
+- `release` 빌드 타입: `isMinifyEnabled = true` · `isShrinkResources = true` · `proguard-android-optimize.txt` + `proguard-rules.pro`.
+- **같은 debug keystore 로 서명**(`signingConfig = signingConfigs.getByName("debug")`) → 기존 v1.8.5 위에 덮어쓰기 업데이트됩니다. 서명 SHA-256 `c5cb25c8…76f8d4` 동일 · 패키지 `com.bestphoto.cleaner` · `versionCode 18` · `versionName 1.8.6`.
+- `proguard-rules.pro` — 통째 `-keep class ** { *; }` 없이 JNI·리플렉션 경계만 좁게 유지:
+  - ML Kit 얼굴 감지(번들): `com.google.mlkit.vision.face.**`, `com.google.mlkit.vision.common.**`, `com.google.android.odml.**`, 번들 protobuf `com.google.android.gms.internal.mlkit_vision_face_bundled.**`, `com.google.mlkit.common.sdkinternal.**` + AAR 동봉 컨슈머 규칙(네이티브 메서드·`zzuw` 필드·`ComponentRegistrar`).
+  - Coil 2.7: `ImageLoaderFactory` 구현만 유지. Kotlin coroutines·OkHttp 4.12·Compose·play-services·ExifInterface·org.json 은 라이브러리 동봉(컨슈머) 규칙으로 충분해 추가 keep 없음.
+  - ML Kit 번들 오프라인 유지 확인: `lib/arm64-v8a/libface_detector_v2_jni.so`·`assets/models_bundled/*`(tflite·emd·pb 16종) 그대로, `FaceRegistrar`·`ThickFaceDetectorCreator`·`MlKitContext`·매니페스트 컴포넌트 이름 유지(mapping.txt 확인).
+  - `packaging.resources.excludes += "okhttp3/internal/publicsuffix/*"` — 네트워크 권한 0개라 쓰이지 않는 접미사 목록 41.5KB 제거. Coil 기본 ImageLoader 가 OkHttp 컴포넌트를 등록하므로 `okhttp3` 의존성은 빼지 않았고 미사용 내부는 R8 이 제거했습니다.
+  - 크래시 스택 복원용 매핑: `app/build/outputs/mapping/release/mapping.txt`.
+
+### 2. 🧹 죽은 코드 삭제 + 남김/정리 판정 단일화
+- 삭제: `keptCustomized` 메모리 변수(쓰기만 하고 읽기 0회 — SessionStore 형식 호환 필드 `PersistedSession.keptCustomized` 는 유지하고 항상 false 기록), `GroupComputation.keptIds`(계산만 하고 미사용 → regroup 마다 Set 구성 낭비 제거, `computeGroups` 의 `favorites`·`reviewedKeep` 파라미터도 제거), 구 v1.8.4 함수 `ReviewHistoryRules.keptAfterRegroup()`·`KeptResult`·`withReviewedKeep()`·`MissingDirectRules.preservedKeptIds()`.
+- 판정 단일화: `MemoryRecommendation.isKept()` / `keptCount()` / `deleteCandidateCount()` / `deleteCandidates()` / `isAllDelete()` 한 기준으로 UI 13곳 교체(배지·개수·문구·삭제 후보·최종 검토). 중복이던 `ReviewHistoryRules.isGroupAllDropped()`·`cleanupCandidateIds()`·`cleanupCandidateCount()` 제거(같은 기준으로 위임 → 제거).
+- `SelfCheck` 63·65 테스트는 v1.8.5 단일 경로(`keptAfterRegroupV2`)로 같은 시나리오(복원 대기·캐시 재확인·직접 남김·새 추천·구버전 kept 보존·v1.8.4 누락 재현)를 검증하도록 옮겼고, 판정 단일화 검증(72) 추가 → **72항목 PASS**.
+- 파일 밖에서 안 쓰던 공개 헬퍼 15개(`Growth.ageMonths/ageDays`, `Timeline.monthLabel`, `MissingGridRules.captionWidthDp/overlayCoverageRatio`, `PlaceLabeler.round5/nearest`, `OutingSessions.dayPartWord/titleOf`, `JpgOptimizeRules.isSupportedImage/matchesFilter`, `PhotoSessions.placeLabelOf`, `StorageCleanup.isOlderThan`, `PhotoGrouping.sameOrientation`, `YearAlbumExporter.relativePathFor`)를 `private`로 좁혔습니다.
+
+### 3. 🧩 UI 중복 통합 · 파일 분리 (`ui/`)
+- 바텀시트/전체화면 시트 뼈대 5중 복사 → `SheetScaffold`(SheetScaffold.kt) 하나로 통합: `AutoCullSheet` · `JpgOptimizeSheet` · `MissingPhotoViewer`(MissingTabScreen) · `DeleteReviewDialog` · `TrashDialog`. (compact: Dialog+24dp Surface+14dp Column / fullScreen: Dialog+fillMaxSize Surface+safeDrawingPadding)
+- `⚖ 나란히 비교 / 🔓 그룹 풀기` 2중 복사 → `CompareActionsRow` 로 통합(`OutingSessionFooter`·`GroupCard`).
+- `PhotoCleanerApp.kt` 8,145줄(컴포저블 64개)을 역할별로 순수 이동:
+  - `PhotoCleanerApp.kt` 1,440줄 — 메인 셸·권한 화면·홈·상단바·하단바·폴더 제외 다이얼로그
+  - `MemoryTabScreen.kt` 2,431줄 — 추억 추천 탭(섹션·나들이 세션 카드·그룹 카드·성장 프로필·정리 뷰·스캔/요약 카드)
+  - `PhotoCards.kt` 675줄 — 사진 타일/카드(추천 카드·메모리 타일·타임라인 셀·즐겨찾기 타일·픽 타일·나란히 타일)
+  - `PhotoSheets.kt` 438줄 — 삭제 전 최종 검토 시트·휴지통 복원 시트
+  - `PhotoDialogs.kt` 1,757줄 — 비교·타임라인 미리보기·스와이프 검토·500장 앨범·연도 추가·취향·프로필·자가 점검 다이얼로그
+  - `TimelineTabScreen.kt` 1,213줄 — 타임라인·달력·즐겨찾기 탭
+  - `CommonUi.kt` 468줄 — 공용 소형 UI(포맷터·필·토글·탭 전환·줌 사진·대시보드 바)
+  - `SheetScaffold.kt` 73줄 — 시트 공통 뼈대
+- 동작·UI 텍스트·상태 흐름 변경 없음(순수 이동 + 통합 · 패키지 `com.bestphoto.cleaner.ui` 공유).
+
+### 4. 검증
+- `versionCode=18` `versionName=1.8.6`, 패키지 `com.bestphoto.cleaner`, 서명 SHA-256 `c5cb25c8…76f8d4`(v1.8.5와 동일 · 덮어쓰기 업데이트), `INTERNET`·`ACCESS_NETWORK_STATE` **0개**, `allowBackup="false"`, APK **15,018,726 bytes**, SHA-256 `8fd016e2…628f38c7`.
+- SelfCheck **72/72 PASS**(v1.8.5 71항목 + v1.8.6 판정 단일화 1항목).
+- ⚠ 실기기(Galaxy S23 FE) 설치 후 R8 빌드 1회 확인 필요: 얼굴 감지(추천 분석)·EXIF 정방향·Coil 썸네일·JPG 최적화·30일 휴지통·🧪 자가 점검. 문제가 생기면 `mapping.txt` 로 스택을 복원해 `proguard-rules.pro` 에 규칙을 보태면 됩니다.
+- `apk-latest` 릴리스 자산: `app-debug.apk`(v1.8.6) + 기존 `dopamine-detox-*.apk` 5개 유지 = 6개.
 
 ---
 

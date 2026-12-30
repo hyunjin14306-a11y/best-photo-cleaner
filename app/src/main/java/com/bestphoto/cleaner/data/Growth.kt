@@ -37,12 +37,12 @@ object Growth {
     }
 
     /** 생일 ~ 기준일 개월 수 (생일 전이면 null) */
-    fun ageMonths(birthday: LocalDate, on: LocalDate): Int? {
+    private fun ageMonths(birthday: LocalDate, on: LocalDate): Int? {
         if (on.isBefore(birthday)) return null
         return ChronoUnit.MONTHS.between(birthday, on).toInt()
     }
 
-    fun ageDays(birthday: LocalDate, on: LocalDate): Int? =
+    private fun ageDays(birthday: LocalDate, on: LocalDate): Int? =
         if (on.isBefore(birthday)) null else ChronoUnit.DAYS.between(birthday, on).toInt()
 
     /**

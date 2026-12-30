@@ -329,7 +329,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
 
     // ── 이어하기 상태 ───────────────────────────────────────────────────
     private var sessionReady = false
-    private var keptCustomized = false
     /** 🛡 v1.8.5 직전 regroup 결과의 keptIds — 새로 복구된 추천 사진 수를 세는 기준선 */
     private var baselineKept: Set<Long> = emptySet()
     private var analysisInProgress = false
@@ -365,7 +364,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val locGranted = hasLocationPermission(application)
         val videoGranted = hasVideoPermission(application)
         if (saved != null) {
-            keptCustomized = saved.keptCustomized
             analysisInProgress = saved.analysisInProgress
             analysisDone = saved.analysisDone
             // 🛡 v1.8.5 — 이전에 저장된 남김(keptIds)을 기준선으로 잡아 두면 캐시 재확인 때 복구된 추천 사진 수를 셀 수 있다
@@ -494,7 +492,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             albumId = st.albumId,
             periodDays = st.periodDays,
             keptIds = st.keptIds.toList(),
-            keptCustomized = keptCustomized,
+            // 저장 형식 호환용 구 필드 — v1.8.5부터 판정에 쓰지 않는다(항상 false)
+            keptCustomized = false,
             timelineSelectedIds = st.timelineSelectedIds.toList(),
             analysisInProgress = analysisInProgress,
             analysisDone = analysisDone,
@@ -762,7 +761,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
 
     /** 묶기 모드·강도·추천 개수가 바뀌면 사용자가 직접 바꿔 둔 남김을 새 추천으로 다시 계산한다 (⭐ 즐겨찾기·🛡 검토 완료 보호는 항상 보호) */
     private fun resetCustomKeptForRegroup() {
-        keptCustomized = false
         analysisDone = false
         baselineKept = emptySet()
         // v1.8.5 — 미검토 사진·명시적 해제 기록은 새 추천으로 다시 계산하되 reviewedKeepIds·즐겨찾기는 남긴다
@@ -779,7 +777,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     fun releaseReviewedKeeps() {
         val count = _state.value.reviewedKeepIds.size + _state.value.explicitDropIds.size
         if (count == 0) return
-        keptCustomized = false
         analysisDone = false
         baselineKept = emptySet()
         _state.update { st ->
@@ -1041,7 +1038,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
 
     private data class GroupComputation(
         val groups: List<PhotoGroupUi>,
-        val keptIds: Set<Long>,
         val count: Int
     )
 
@@ -1077,15 +1073,13 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         mode: ShootMode,
         sens: Sensitivity,
         features: Map<Long, PhotoFeatures>,
-        favorites: Set<Long>,
         ungrouped: Set<Long>,
         basis: GroupBasis = GroupBasis.TIME_PLACE,
         groupingMode: GroupingMode = GroupingMode.OUTING,
         outingStrength: OutingStrength = OutingStrength.RELAXED,
         pickPref: PickCountPref = PickCountPref.AUTO,
         taste: TasteProfile = TasteProfile(),
-        genre: PhotoGenre = PhotoGenre.AUTO,
-        reviewedKeep: Set<Long> = emptySet()
+        genre: PhotoGenre = PhotoGenre.AUTO
     ): GroupComputation {
         val items = ArrayList<ClusteredPhoto<GalleryPhoto>>(photos.size)
         for (p in photos) {
@@ -1111,7 +1105,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 strength = outingStrength
             )
             val groups = ArrayList<PhotoGroupUi>()
-            val kept = HashSet<Long>()
             for (s in sessions) {
                 // 🔓 그룹 풀기로 표시된 사진은 세션에서 빼 낱장 컷으로
                 val active = ArrayList<ClusteredPhoto<GalleryPhoto>>(s.items.size)
@@ -1138,9 +1131,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 val scored = active.map { cp -> scoredOf(cp, mode, taste, genre) }
                 val picks = scored.filter { it.photo.id in pickIds }.sortedWith(scoreOrder)
                 val rest = scored.filter { it.photo.id !in pickIds }.sortedWith(scoreOrder)
-                kept.addAll(pickIds)
-                // 🛡 v1.8.4 이미 검토해서 남긴 사진은 이 세션에서 다시 정리 후보가 되지 않는다
-                for (sp in scored) if (sp.photo.id in reviewedKeep) kept.add(sp.photo.id)
                 groups.add(
                     PhotoGroupUi(
                         photos = picks + rest,
@@ -1152,12 +1142,11 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     )
                 )
             }
-            for (g in groups) for (sp in g.photos) if (sp.photo.id in favorites) kept.add(sp.photo.id)
             val multi = groups.filter { it.photos.size > 1 }
                 .sortedByDescending { g -> g.photos.maxOf { it.photo.dateTakenMs } }
             val singles = groups.filter { it.photos.size == 1 }
                 .sortedByDescending { g -> g.photos[0].photo.dateTakenMs }
-            return GroupComputation(multi + singles, kept, items.size)
+            return GroupComputation(multi + singles, items.size)
         }
 
         // ── 🎯 v1.4.1/v1.5.0 정밀 중복·연사 모드 (4중 게이트) ────────────────────
@@ -1196,13 +1185,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             .sortedByDescending { g -> g.photos.maxOf { it.photo.dateTakenMs } }
         val singles = scoredGroups.filter { it.photos.size == 1 }
             .sortedByDescending { g -> g.photos[0].photo.dateTakenMs }
-        // 기본 '남김' = 각 그룹의 추천 컷 + 즐겨찾기(절대 삭제되지 않게 보호) + 🛡 검토 완료 보호
-        val kept = HashSet<Long>()
-        multi.forEach { kept.add(it.recommended.photo.id) }
-        for (g in scoredGroups) for (sp in g.photos) {
-            if (sp.photo.id in favorites || sp.photo.id in reviewedKeep) kept.add(sp.photo.id)
-        }
-        return GroupComputation(multi + singles, kept, items.size)
+        return GroupComputation(multi + singles, items.size)
     }
 
     /** 캐시된 특징으로 즉시 다시 채점·묶기 (모드/민감도/묶음기준/나들이 강도·추천 개수 변경, 삭제 후, 캐시 복원, 그룹 풀기) */
@@ -1218,7 +1201,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val taste = snapshot.tasteProfile
         val genre = snapshot.photoGenre
         val photos = snapshot.filteredPhotos
-        val favorites = snapshot.favoriteIds
         val ungrouped = snapshot.ungroupedIds
         val reviewedKeep = snapshot.reviewedKeepIds
         val explicitDrop = snapshot.explicitDropIds
@@ -1239,7 +1221,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         regroupJob = viewModelScope.launch {
             val features = withContext(Dispatchers.Default) { collectFeatures(photos) }
             val comp = withContext(Dispatchers.Default) {
-                computeGroups(photos, mode, sens, features, favorites, ungrouped, basis, groupingMode, outingStrength, pickPref, taste, genre, reviewedKeep)
+                computeGroups(photos, mode, sens, features, ungrouped, basis, groupingMode, outingStrength, pickPref, taste, genre)
             }
             // 🛡 v1.8.5 — 그룹마다 '💛 추천 컷' id 를 모은다. 낱장 컷(정리 대상이 아닌 1장 그룹)은 제외.
             val groupPicks = comp.groups.filter { it.photos.size > 1 }.map { g ->
@@ -1324,7 +1306,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             val drops = if (nowKept) cur.explicitDropIds - photoId else cur.explicitDropIds + photoId
             cur.copy(keptIds = kept, reviewedKeepIds = reviewed, explicitDropIds = drops)
         }
-        keptCustomized = true
         persistSession()
         recordTaste(listOf(photoId), kept = nowKept)
     }
@@ -1340,7 +1321,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 explicitDropIds = (st.explicitDropIds + groupPhotoIds) - next
             )
         }
-        keptCustomized = true
         persistSession()
         recordTaste(listOf(photoId), kept = true)
         recordTaste(groupPhotoIds.filter { it != photoId && it !in _state.value.favoriteIds }, kept = false)
@@ -1356,7 +1336,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 explicitDropIds = st.explicitDropIds - groupPhotoIds
             )
         }
-        keptCustomized = true
         persistSession()
     }
 
@@ -1373,7 +1352,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 explicitDropIds = (st.explicitDropIds + groupPhotoIds) - protect
             )
         }
-        keptCustomized = true
         persistSession()
         val keepNow = pickIds.filterTo(HashSet()) { it in groupPhotoIds }
         recordTaste(keepNow, kept = true)
@@ -1399,7 +1377,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             }
         }
         if (added) {
-            keptCustomized = true
             recordTaste(listOf(photoId), kept = true)
         }
         persistSession()
@@ -1481,7 +1458,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             )
         }
         if (added > 0) {
-            keptCustomized = true
             recordTaste(ids.filter { it in _state.value.favoriteIds }, kept = true)
             persistSession()
             setMessage("⭐ ${added}장을 즐겨찾기에 추가했어요. 정리 대상에서 보호돼요.")
@@ -1500,7 +1476,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 explicitDropIds = cur.explicitDropIds - set
             )
         }
-        keptCustomized = true
         persistSession()
         recordTaste(set, kept = true)
         setMessage("🙆 ${set.size}장을 보관(남김)으로 표시했어요.")
@@ -1533,7 +1508,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 swipeUndo = (cur.swipeUndo + entry).takeLast(SWIPE_UNDO_LIMIT)
             )
         }
-        keptCustomized = true
         persistSession()
         when (action) {
             SwipeAction.KEEP -> recordTaste(listOf(photoId), kept = true)
@@ -1613,7 +1587,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             )
         }
         if (added > 0) {
-            keptCustomized = true
             recordTaste(ids.filter { it in _state.value.favoriteIds }, kept = true)
             persistSession()
             setMessage("⭐ ${added}장을 즐겨찾기에 추가했어요. 정리 대상에서 보호돼요.")
@@ -1639,7 +1612,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 missingIncludedIds = next.queueIds
             )
         }
-        keptCustomized = true
         persistSession()
         recordTaste(set, kept = true)
         setMessage("🙆 ${set.size}장을 보관(남김)으로 표시했어요.")
@@ -2530,7 +2502,6 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 cachedCount = countCached(filtered)
             )
         }
-        keptCustomized = true
         saveNotesAsync()
         // 🛡 v1.8.5 — 삭제 직후 regroup 의 복구 수 기준선을 맞춘다
         baselineKept = _state.value.keptIds

@@ -51,7 +51,7 @@ object YearAlbumExporter {
     fun pickFolderName(year: Int, limit: Int): String = "베스트앨범_${year}_$limit"
 
     /** 폴더 이름을 직접 지정한 Pictures 상대 경로 */
-    fun relativePathFor(folder: String): String = "${Environment.DIRECTORY_PICTURES}/$folder"
+    private fun relativePathFor(folder: String): String = "${Environment.DIRECTORY_PICTURES}/$folder"
 
     /** 화면에 보여 줄 폴더 표시: Pictures/베스트앨범_2026/ */
     fun folderLabel(year: Int): String = "Pictures/${folderName(year)}/"

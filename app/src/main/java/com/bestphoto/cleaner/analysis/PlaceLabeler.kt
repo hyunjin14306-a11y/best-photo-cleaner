@@ -307,7 +307,7 @@ object PlaceLabeler {
     fun isFinite(v: Double): Boolean = v.isFinite()
 
     /** 위경도를 소수점 5자리(약 1m)로 반올림한 캐시·비교용 좌표 */
-    fun round5(v: Double): Double = round(v * 100_000.0) / 100_000.0
+    private fun round5(v: Double): Double = round(v * 100_000.0) / 100_000.0
 
     /**
      * EXIF에서 읽은 위경도를 검증·정규화한다.
@@ -332,7 +332,7 @@ object PlaceLabeler {
     }
 
     /** 가장 가까운 대표 지역과 그 거리(미터) */
-    fun nearest(lat: Double, lon: Double): Pair<Place, Double>? {
+    private fun nearest(lat: Double, lon: Double): Pair<Place, Double>? {
         var best: Place? = null
         var bestD = Double.MAX_VALUE
         for (p in PLACES) {

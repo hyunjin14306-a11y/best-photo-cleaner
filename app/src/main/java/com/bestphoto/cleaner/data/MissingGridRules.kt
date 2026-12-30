@@ -47,7 +47,7 @@ object MissingGridRules {
     }
 
     /** 하단 캡션 바의 최대 너비 추정(dp) — 큰 글꼴 배율에서도 dp 고정 글자라 타일보다 커지지 않는다 */
-    fun captionWidthDp(columns: Int): Float = when (normalizeColumns(columns)) {
+    private fun captionWidthDp(columns: Int): Float = when (normalizeColumns(columns)) {
         2 -> 62f
         3 -> 56f
         else -> 52f
@@ -61,7 +61,7 @@ object MissingGridRules {
     }
 
     /** 체크 배지(원) + 하단 캡션이 타일에서 덮는 면적 비율 */
-    fun overlayCoverageRatio(tileDp: Float, columns: Int): Float {
+    private fun overlayCoverageRatio(tileDp: Float, columns: Int): Float {
         val tile = tileDp.coerceAtLeast(1f)
         val r = CHECK_BADGE_DP / 2f
         val badgeArea = Math.PI.toFloat() * r * r

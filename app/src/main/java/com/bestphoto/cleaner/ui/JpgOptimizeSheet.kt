@@ -104,82 +104,74 @@ internal fun JpgOptimizeSheet(
     val selectedBytes = remember(selectedPhotos) { selectedPhotos.sumOf { it.sizeBytes } }
     val allSelected = candidates.isNotEmpty() && candidates.all { it.id in j.selectedIds }
 
-    Dialog(
-        onDismissRequest = { if (!j.running) onDismiss() },
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background
-        ) {
-            Column(
+    SheetScaffold(
+        onDismiss = onDismiss,
+        fullScreen = true,
+        dismissEnabled = !j.running,
+        header = {
+            // 헤더
+            Row(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .safeDrawingPadding()
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                // 헤더
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "🗜 JPG 용량 최적화",
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 18.sp,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            when (j.mode) {
-                                JpgOptimizeMode.SELECTED -> "① 선택한 사진만 변환 · ${j.sourceLabel}"
-                                JpgOptimizeMode.BATCH -> "② 대용량 일괄 추천 변환 · 즐겨찾기 보호 ${if (j.protectFavorites) "ON" else "OFF"}"
-                            },
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    IconButton(onClick = { if (j.running) viewModel.cancelJpgOptimize() else onDismiss() }) {
-                        Text("✕", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "🗜 JPG 용량 최적화",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 18.sp,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        when (j.mode) {
+                            JpgOptimizeMode.SELECTED -> "① 선택한 사진만 변환 · ${j.sourceLabel}"
+                            JpgOptimizeMode.BATCH -> "② 대용량 일괄 추천 변환 · 즐겨찾기 보호 ${if (j.protectFavorites) "ON" else "OFF"}"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
-
-                val report = j.report
-                when {
-                    j.showAlreadyTrash && j.alreadyPairs.isNotEmpty() -> JpgAlreadyTrashContent(
-                        j = j,
-                        viewModel = viewModel
-                    )
-
-                    j.finished && report != null -> JpgResultContent(
-                        state = state,
-                        j = j,
-                        report = report,
-                        viewModel = viewModel,
-                        onDismiss = onDismiss
-                    )
-
-                    j.running -> JpgRunningContent(j = j, onCancel = viewModel::cancelJpgOptimize)
-
-                    else -> JpgConfigContent(
-                        state = state,
-                        j = j,
-                        candidates = candidates,
-                        filterCounts = filterCounts,
-                        selectedPhotos = selectedPhotos,
-                        selectedBytes = selectedBytes,
-                        allSelected = allSelected,
-                        viewModel = viewModel,
-                        onDismiss = onDismiss
-                    )
+                IconButton(onClick = { if (j.running) viewModel.cancelJpgOptimize() else onDismiss() }) {
+                    Text("✕", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 }
             }
+
+        },
+    ) {
+        val report = j.report
+        when {
+            j.showAlreadyTrash && j.alreadyPairs.isNotEmpty() -> JpgAlreadyTrashContent(
+                j = j,
+                viewModel = viewModel
+            )
+
+            j.finished && report != null -> JpgResultContent(
+                state = state,
+                j = j,
+                report = report,
+                viewModel = viewModel,
+                onDismiss = onDismiss
+            )
+
+            j.running -> JpgRunningContent(j = j, onCancel = viewModel::cancelJpgOptimize)
+
+            else -> JpgConfigContent(
+                state = state,
+                j = j,
+                candidates = candidates,
+                filterCounts = filterCounts,
+                selectedPhotos = selectedPhotos,
+                selectedBytes = selectedBytes,
+                allSelected = allSelected,
+                viewModel = viewModel,
+                onDismiss = onDismiss
+            )
         }
     }
 }

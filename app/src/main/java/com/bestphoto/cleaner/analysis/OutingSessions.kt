@@ -100,7 +100,7 @@ object OutingSessions {
     }
 
     /** GPS 없는 세션 제목에 쓰는 시간대 낱말 */
-    fun dayPartWord(hour: Int): String = when {
+    private fun dayPartWord(hour: Int): String = when {
         hour in 0..4 -> "새벽"
         hour in 5..8 -> "아침"
         hour in 9..11 -> "오전"
@@ -110,7 +110,7 @@ object OutingSessions {
     }
 
     /** 📋 세션 제목: "📍 전북 익산시 부근 · 10:15~12:20 (84장)" / "🕒 12월 20일 오전 나들이 · 10:15~11:50 (42장)" */
-    fun titleOf(startMs: Long, endMs: Long, count: Int, placeLabel: String?, zone: ZoneId = ZoneId.systemDefault()): String {
+    private fun titleOf(startMs: Long, endMs: Long, count: Int, placeLabel: String?, zone: ZoneId = ZoneId.systemDefault()): String {
         val time = timeLabel(startMs, endMs, zone)
         if (startMs <= 0L) return "🕒 날짜 정보 없음 · ${count}장"
         return if (placeLabel != null) {

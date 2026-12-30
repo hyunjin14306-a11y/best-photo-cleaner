@@ -273,7 +273,7 @@ object JpgOptimizeRules {
         return out.sortedWith(compareByDescending<OptimizedOriginalPair> { it.savedBytes }.thenByDescending { it.original.id })
     }
 
-    fun isSupportedImage(mimeType: String, displayName: String): Boolean {
+    private fun isSupportedImage(mimeType: String, displayName: String): Boolean {
         val m = mimeType.lowercase(Locale.US)
         if (m.startsWith("image/")) return true
         val n = displayName.lowercase(Locale.US)
@@ -281,7 +281,7 @@ object JpgOptimizeRules {
             n.endsWith(".heic") || n.endsWith(".heif") || n.endsWith(".webp")
     }
 
-    fun matchesFilter(p: GalleryPhoto, filter: JpgBatchFilter): Boolean = when (filter) {
+    private fun matchesFilter(p: GalleryPhoto, filter: JpgBatchFilter): Boolean = when (filter) {
         JpgBatchFilter.MB3 -> p.sizeBytes >= 3L * MB
         JpgBatchFilter.MB5 -> p.sizeBytes >= 5L * MB
         JpgBatchFilter.PNG_HEIC -> {

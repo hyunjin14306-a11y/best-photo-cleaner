@@ -1843,8 +1843,6 @@ object SelfCheck {
             val keepOk = kept1.keptIds == setOf(9L, 2L) && kept1.queueIds == setOf(1L) && kept1.selectedIds == setOf(3L)
             val del1 = MissingDirectRules.applyDelete(setOf(2L, 9L), setOf(1L, 2L), setOf(2L), listOf(2L))
             val deleteOk = del1.keptIds == setOf(9L) && del1.queueIds == setOf(1L) && del1.selectedIds.isEmpty()
-            val preserved = MissingDirectRules.preservedKeptIds(setOf(1L, 2L, 3L, 77L), setOf(1L, 2L, 3L, 4L), setOf(4L))
-            val preservedOk = preserved == setOf(1L, 2L, 3L, 4L) // 삭제된 77 제외 · 갤러리에 남은 즐겨찾기 4 포함
             val t3s = MissingGridRules.tileWidthDp(360f, 3)
             val t4s = MissingGridRules.tileWidthDp(360f, 4)
             val t3 = MissingGridRules.tileWidthDp(393f, 3)
@@ -1856,14 +1854,14 @@ object SelfCheck {
                 MissingGridRules.actionKeepLabel(3, false) == "🙆 남김" &&
                 MissingGridRules.actionKeepLabel(3, true) == "✓ 남김" &&
                 MissingGridRules.actionKeepLabel(4, true) == "✓남김"
-            val ok = canOk && targetOk && noticeOk && bucketsKeepOk && keepOk && deleteOk && preservedOk && fitOk && labelOk
+            val ok = canOk && targetOk && noticeOk && bucketsKeepOk && keepOk && deleteOk && fitOk && labelOk
             results.add(
                 Result(
                     "📦 빠진 사진 바로 정리·남김 규칙: 제외 폴더 포함·즐겨찾기 보호·폴더 설정 유지·상태 일관성·버튼 폭(v1.8.3)",
                     ok,
                     "직접 정리 대상=${targets.map { it.id }}(즐겨찾기 4·없는 99 제외, 제외 폴더 3 포함)=$targetOk · 제외 폴더 안내 '${notice?.take(28)}…'=$noticeOk · " +
                         "폴더 설정 유지=${MissingDirectRules.excludedBucketsAfterDirectDelete(exc)} · 남김→kept=${kept1.keptIds}/큐=${kept1.queueIds}/선택=${kept1.selectedIds} · " +
-                        "삭제 후 kept=${del1.keptIds}/큐=${del1.queueIds}/선택=${del1.selectedIds} · regroup 보존 kept=${preserved.sorted()} · " +
+                        "삭제 후 kept=${del1.keptIds}/큐=${del1.queueIds}/선택=${del1.selectedIds} · " +
                         "버튼 폭 393dp 3열=${fmt(MissingGridRules.actionButtonWidthDp(t3))}dp · 360dp 3열=${fmt(MissingGridRules.actionButtonWidthDp(t3s))}dp · " +
                         "360dp 4열=${fmt(MissingGridRules.actionButtonWidthDp(t4s))}dp(최소 ${MissingGridRules.ACTION_MIN_BUTTON_WIDTH_DP.toInt()}dp)=$fitOk · 문구=$labelOk"
                 )
@@ -2037,28 +2035,35 @@ object SelfCheck {
             )
             val delOk = after.keptIds == setOf(3L, 4L, 6L, 9L) && after.reviewedKeepIds == setOf(3L, 4L, 6L)
             val ex = setOf(3L, 4L, 6L, 7L, 9L, 10L)
-            val d1 = ReviewHistoryRules.keptAfterRegroup(
-                currentKeptIds = emptySet(), reviewedKeepIds = setOf(10L), favoriteIds = setOf(9L),
-                existingIds = ex, defaultKeptIds = setOf(3L), pendingRestoreKept = setOf(4L, 99L),
-                keptCustomized = false, analysisDoneBefore = false
+            // v1.8.5 단일 경로(keptAfterRegroupV2)로 regroup 보존 시나리오를 그대로 검증한다
+            // ① 구버전(v≤5)에서 넘어온 keptIds — 갤러리에 남은 것만 유지 + 남은 즐겨찾기 포함 (옛 구버전 kept 보존 의미)
+            val preserved = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = emptySet(), favoriteIds = setOf(4L), existingIds = setOf(1L, 2L, 3L, 4L),
+                groups = emptyList(), legacyKeptIds = setOf(1L, 2L, 3L, 77L)
+            ).keptIds
+            val preservedOk = preserved == setOf(1L, 2L, 3L, 4L) // 삭제된 77 제외 · 갤러리에 남은 즐겨찾기 4 포함
+            // ② 복원 대기 keptIds(그룹 밖 4 · 없는 99) → 남은 것만 보존 + 검토 보호 10 + 즐겨찾기 9
+            val d1 = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = setOf(10L), favoriteIds = setOf(9L), existingIds = ex,
+                groups = emptyList(), legacyKeptIds = setOf(4L, 99L)
             )
-            val pendingOk = d1.keptIds == setOf(4L, 9L, 10L) && d1.pendingApplied
-            val d2 = ReviewHistoryRules.keptAfterRegroup(
-                currentKeptIds = setOf(4L, 77L), reviewedKeepIds = setOf(10L), favoriteIds = setOf(9L),
-                existingIds = ex, defaultKeptIds = setOf(3L), pendingRestoreKept = null,
-                keptCustomized = false, analysisDoneBefore = true
+            val pendingOk = d1.keptIds == setOf(4L, 9L, 10L)
+            // ③ 캐시 재확인(analysisDone) — 이전 keptIds(4·77)를 보존한다
+            val d2 = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = setOf(10L), favoriteIds = setOf(9L), existingIds = ex,
+                groups = emptyList(), legacyKeptIds = setOf(4L, 77L)
             )
-            val doneOk = d2.keptIds == setOf(4L, 9L, 10L) && !d2.pendingApplied
-            val d3 = ReviewHistoryRules.keptAfterRegroup(
-                currentKeptIds = setOf(4L, 77L), reviewedKeepIds = setOf(10L), favoriteIds = emptySet(),
-                existingIds = ex, defaultKeptIds = setOf(3L), pendingRestoreKept = null,
-                keptCustomized = true, analysisDoneBefore = false
+            val doneOk = d2.keptIds == setOf(4L, 9L, 10L)
+            // ④ 직접 바꾼 남김(커스텀) — 즐겨찾기 없이도 keptIds(4·77) 중 남은 4만 보존
+            val d3 = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = setOf(10L), favoriteIds = emptySet(), existingIds = ex,
+                groups = emptyList(), legacyKeptIds = setOf(4L, 77L)
             )
             val customOk = d3.keptIds == setOf(4L, 10L)
-            val d4 = ReviewHistoryRules.keptAfterRegroup(
-                currentKeptIds = setOf(4L), reviewedKeepIds = setOf(10L), favoriteIds = setOf(9L),
-                existingIds = ex, defaultKeptIds = setOf(3L), pendingRestoreKept = null,
-                keptCustomized = false, analysisDoneBefore = false
+            // ⑤ 첫 분석/새 추천 — 이전 keptIds(4)는 버리고 새 추천 컷(3) + 검토 보호 10 + 즐겨찾기 9
+            val d4 = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = setOf(10L), favoriteIds = setOf(9L), existingIds = ex,
+                groups = listOf(ReviewHistoryRules.GroupPicks(ex, setOf(3L))), explicitDropIds = emptySet()
             )
             val freshOk = d4.keptIds == setOf(3L, 9L, 10L)
             val t = 1_800_000_000_000L
@@ -2074,25 +2079,32 @@ object SelfCheck {
             val sessions = OutingSessions.group(sessCl, { it.timeMs }, { it.features.lat }, { it.features.lon }, OutingStrength.RELAXED)
             val sessOk = sessions.size == 1 && sessions[0].size == 5 && OutingSessions.pickCount(PickCountPref.AUTO, 5) == 1
             val sessionIds = (1L..5L).toList()
-            val keptAll = ReviewHistoryRules.withReviewedKeep(setOf(1L), setOf(1L, 2L, 3L, 4L, 5L), emptySet(), sessionIds.toSet())
-            val zeroOk = ReviewHistoryRules.cleanupCandidateCount(sessionIds, keptAll, emptySet()) == 0
-            val partialKept = ReviewHistoryRules.withReviewedKeep(setOf(1L), setOf(3L, 4L), emptySet(), sessionIds.toSet())
-            val partialOk = ReviewHistoryRules.cleanupCandidateCount(sessionIds, partialKept, emptySet()) == 2
+            val keptAll = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = setOf(1L, 2L, 3L, 4L, 5L), favoriteIds = emptySet(),
+                existingIds = sessionIds.toSet(), groups = emptyList()
+            ).keptIds
+            val zeroOk = MemoryRecommendation.deleteCandidateCount(sessionIds, keptAll, emptySet()) == 0
+            val partialKept = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = setOf(1L, 3L, 4L), favoriteIds = emptySet(),
+                existingIds = sessionIds.toSet(), groups = emptyList()
+            ).keptIds
+            val partialOk = MemoryRecommendation.deleteCandidateCount(sessionIds, partialKept, emptySet()) == 2
             val manualOff = ReviewHistoryRules.withManualKeep(setOf(1L, 2L), listOf(2L), false) == setOf(1L)
             val manualOn = ReviewHistoryRules.withManualKeep(setOf(1L), listOf(2L), true) == setOf(1L, 2L)
             val groupKeep = ReviewHistoryRules.withGroupKeep(setOf(1L, 2L, 3L), setOf(1L, 2L, 3L), setOf(1L)) == setOf(1L)
             val recompute = ReviewHistoryRules.keptForRecompute(setOf(1L, 2L, 3L), setOf(2L), setOf(3L)) == setOf(2L, 3L)
-            val ok = sibOk && delOk && pendingOk && doneOk && customOk && freshOk && sessOk && zeroOk && partialOk &&
+            val ok = sibOk && delOk && preservedOk && pendingOk && doneOk && customOk && freshOk && sessOk && zeroOk && partialOk &&
                 manualOff && manualOn && groupKeep && recompute
             results.add(
                 Result(
-                    "🛡 삭제 후 생존 형제 보호·regroup 보존(그룹 밖·analysisDone·keptCustomized=false)·과거 보호 그룹 정리 대상 0·남김 해제(v1.8.4)",
+                    "🛡 삭제 후 생존 형제 보호·regroup 보존(그룹 밖·analysisDone·직접 남김·새 추천)·과거 보호 그룹 정리 대상 0·남김 해제(v1.8.4·v1.8.5 경로)",
                     ok,
                     "생존 형제=${siblings.sorted()} · 삭제 후 kept=${after.keptIds.sorted()}/reviewed=${after.reviewedKeepIds.sorted()} · " +
-                        "pending(그룹 밖 4·없는 99)=${d1.keptIds.sorted()}/적용=${d1.pendingApplied} · " +
-                        "analysisDone&미커스텀=${d2.keptIds.sorted()} · 커스텀=${d3.keptIds.sorted()} · 새 추천=${d4.keptIds.sorted()} · " +
-                        "5장 세션 추천 ${OutingSessions.pickCount(PickCountPref.AUTO, 5)}장·과거 보호만→정리 후보 ${ReviewHistoryRules.cleanupCandidateCount(sessionIds, keptAll, emptySet())}장 " +
-                        "(일부 보호→${ReviewHistoryRules.cleanupCandidateCount(sessionIds, partialKept, emptySet())}장) · 남김해제/추가=$manualOff/$manualOn · 재추천 시 kept=${ReviewHistoryRules.keptForRecompute(setOf(1L, 2L, 3L), setOf(2L), setOf(3L)).sorted()}"
+                        "구버전 kept 보존=${preserved.sorted()}=$preservedOk · " +
+                        "복원 대기(그룹 밖 4·없는 99)=${d1.keptIds.sorted()} · " +
+                        "캐시 재확인=${d2.keptIds.sorted()} · 직접 남김=${d3.keptIds.sorted()} · 새 추천=${d4.keptIds.sorted()} · " +
+                        "5장 세션 추천 ${OutingSessions.pickCount(PickCountPref.AUTO, 5)}장·과거 보호만→정리 후보 ${MemoryRecommendation.deleteCandidateCount(sessionIds, keptAll, emptySet())}장 " +
+                        "(일부 보호→${MemoryRecommendation.deleteCandidateCount(sessionIds, partialKept, emptySet())}장) · 남김해제/추가=$manualOff/$manualOn · 재추천 시 kept=${ReviewHistoryRules.keptForRecompute(setOf(1L, 2L, 3L), setOf(2L), setOf(3L)).sorted()}"
                 )
             )
         }
@@ -2112,8 +2124,8 @@ object SelfCheck {
             )
             val keptOk = plan.keptIds == setOf(1L, 2L, 3L, 11L, 14L, 16L)
             val picksOk = plan.protectedPickIds == setOf(1L, 2L, 3L, 11L)
-            val cand1 = ReviewHistoryRules.cleanupCandidateIds(g1.photoIds, plan.keptIds, emptySet())
-            val cand2 = ReviewHistoryRules.cleanupCandidateIds(g2.photoIds, plan.keptIds, emptySet())
+            val cand1 = MemoryRecommendation.deleteCandidates(g1.photoIds, plan.keptIds, emptySet())
+            val cand2 = MemoryRecommendation.deleteCandidates(g2.photoIds, plan.keptIds, emptySet())
             val candOk = cand1.size == 5 && cand2 == listOf(12L, 13L, 15L) && 1L !in cand1 && 2L !in cand1 && 3L !in cand1
             // v1.8.4 저장본(오염)에 1~3만 남아 있었다면 복구된 추천 컷은 11 (1장)
             val savedV184Kept = setOf(1L, 2L, 3L)
@@ -2143,20 +2155,19 @@ object SelfCheck {
                 ReviewHistoryRules.GroupPicks((1L..8L).toSet(), setOf(2L, 3L, 4L)),      // 추천이 1→4로 바뀜
                 ReviewHistoryRules.GroupPicks((21L..25L).toSet(), setOf(21L, 22L))      // 새로 합쳐진 그룹
             )
-            // v1.8.4는 이전 keptIds({1,2,3})만 남겨 새 그룹 21·22와 바뀐 추천 4가 모두 정리 대상으로 빠졌다
-            val oldV184 = ReviewHistoryRules.keptAfterRegroup(
-                currentKeptIds = setOf(1L, 2L, 3L), reviewedKeepIds = emptySet(), favoriteIds = emptySet(),
-                existingIds = existing, defaultKeptIds = setOf(2L, 3L, 4L, 21L, 22L), pendingRestoreKept = null,
-                keptCustomized = false, analysisDoneBefore = true
-            )
-            val oldLost = existing.count { it !in oldV184.keptIds && it in setOf(4L, 21L, 22L) }
+            // v1.8.4는 이전 keptIds({1,2,3})만 남기고 추천 컷 보호가 없어 새 그룹 21·22와 바뀐 추천 4가 모두 정리 대상으로 빠졌다
+            val oldNoPickKept = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = emptySet(), favoriteIds = emptySet(), existingIds = existing,
+                groups = emptyList(), legacyKeptIds = setOf(1L, 2L, 3L)
+            ).keptIds
+            val oldLost = existing.count { it !in oldNoPickKept && it in setOf(4L, 21L, 22L) }
             val plan = ReviewHistoryRules.keptAfterRegroupV2(
                 reviewedKeepIds = emptySet(), favoriteIds = emptySet(), existingIds = existing,
                 groups = newGroups, explicitDropIds = emptySet()
             )
             val keptOk = plan.keptIds == setOf(2L, 3L, 4L, 21L, 22L)
             // 새 그룹은 남길 사진 2장·정리 후보 3장, 머문 추천 2·3·4는 모두 남김
-            val candNew = ReviewHistoryRules.cleanupCandidateIds((21L..25L).toSet(), plan.keptIds, emptySet())
+            val candNew = MemoryRecommendation.deleteCandidates((21L..25L).toSet(), plan.keptIds, emptySet())
             val candOk = candNew == listOf(23L, 24L, 25L)
             val oldLostOk = oldLost == 3
             val ok = keptOk && candOk && oldLostOk
@@ -2165,7 +2176,7 @@ object SelfCheck {
                     "🛡 새 그룹·추천 변경 regroup — 새 추천 컷(21·22·4) 자동 보호·v1.8.4 누락 재현(v1.8.5)",
                     ok,
                     "v1.8.5 kept=${plan.keptIds.sorted()} · 새 그룹 정리 후보=${candNew.sorted()} · " +
-                        "v1.8.4(같은 상황) 남김=${oldV184.keptIds.sorted()} → 새 추천 컷 ${oldLost}장 누락=$oldLostOk"
+                        "v1.8.4(같은 상황) 남김=${oldNoPickKept.sorted()} → 새 추천 컷 ${oldLost}장 누락=$oldLostOk"
                 )
             )
         }
@@ -2180,10 +2191,10 @@ object SelfCheck {
             val withFav = MemoryRecommendation.isRecommendedOnly(ids, picks, setOf(1L, 2L, 3L), setOf(5L))
             val extraKept = MemoryRecommendation.isRecommendedOnly(ids, picks, setOf(1L, 2L, 3L, 4L), emptySet())
             val partial = MemoryRecommendation.isRecommendedOnly(ids, picks, setOf(1L, 2L), emptySet())
-            val allDel = ReviewHistoryRules.isGroupAllDropped(ids, emptySet(), emptySet())
+            val allDel = MemoryRecommendation.isAllDelete(ids, emptySet(), emptySet())
             val memAllDel = MemoryRecommendation.isAllDelete(ids, emptySet(), emptySet())
-            val notAll = ReviewHistoryRules.isGroupAllDropped(ids, setOf(1L), emptySet())
-            val favProtect = ReviewHistoryRules.isGroupAllDropped(ids, emptySet(), setOf(8L))
+            val notAll = MemoryRecommendation.isAllDelete(ids, setOf(1L), emptySet())
+            val favProtect = MemoryRecommendation.isAllDelete(ids, emptySet(), setOf(8L))
             // 모두 정리 상태에서는 '추천만 남김'이 선택되면 안 된다
             val allDelNotPicksOnly = !MemoryRecommendation.isRecommendedOnly(ids, picks, emptySet(), emptySet())
             val ok = !broken && fixed && withFav && !extraKept && !partial && allDel && memAllDel && !notAll &&
@@ -2210,14 +2221,14 @@ object SelfCheck {
                 groups = listOf(g1, g2), explicitDropIds = setOf(1L)
             )
             val drop1Ok = planDrop1.keptIds == setOf(2L, 3L, 11L) && planDrop1.droppedPickIds == setOf(1L) &&
-                ReviewHistoryRules.cleanupCandidateIds(g1.photoIds, planDrop1.keptIds, emptySet()).contains(1L)
+                MemoryRecommendation.deleteCandidates(g1.photoIds, planDrop1.keptIds, emptySet()).contains(1L)
             // ② 추천이 1장뿐인 그룹의 추천을 해제 → 모두 정리 대상 (문구는 경고·'추천만 남김' 아님)
             val planDropAll = ReviewHistoryRules.keptAfterRegroupV2(
                 reviewedKeepIds = emptySet(), favoriteIds = emptySet(), existingIds = existing,
                 groups = listOf(g2), explicitDropIds = setOf(11L)
             )
             val dropAllOk = planDropAll.keptIds.isEmpty() &&
-                ReviewHistoryRules.isGroupAllDropped(g2.photoIds, planDropAll.keptIds, emptySet()) &&
+                MemoryRecommendation.isAllDelete(g2.photoIds, planDropAll.keptIds, emptySet()) &&
                 !MemoryRecommendation.isRecommendedOnly(g2.photoIds, g2.pickIds, planDropAll.keptIds, emptySet())
             // ③ '이 사진만 남기기'(추천 아닌 4) → 4만 남고 추천 1·2·3은 정리 대상
             val keepOnlyReviewed = ReviewHistoryRules.withGroupKeep(emptySet(), g1.photoIds, setOf(4L))
@@ -2237,7 +2248,7 @@ object SelfCheck {
             )
             val picksOk = planPicks.keptIds == setOf(1L, 2L, 3L) &&
                 MemoryRecommendation.isRecommendedOnly(g1.photoIds, g1.pickIds, planPicks.keptIds, emptySet()) &&
-                ReviewHistoryRules.cleanupCandidateIds(g1.photoIds, planPicks.keptIds, emptySet()).size == 5
+                MemoryRecommendation.deleteCandidates(g1.photoIds, planPicks.keptIds, emptySet()).size == 5
             // ⑤ '🙆 모두 남김' → 전원 남김
             val allReviewed = ReviewHistoryRules.withGroupKeep(emptySet(), g1.photoIds, g1.photoIds)
             val allDropCleared = (emptySet<Long>() + g1.photoIds) - g1.photoIds
@@ -2246,17 +2257,17 @@ object SelfCheck {
                 groups = listOf(g1), explicitDropIds = allDropCleared
             )
             val allOk = planAll.keptIds == g1.photoIds &&
-                ReviewHistoryRules.cleanupCandidateIds(g1.photoIds, planAll.keptIds, emptySet()).isEmpty()
+                MemoryRecommendation.deleteCandidates(g1.photoIds, planAll.keptIds, emptySet()).isEmpty()
             val ok = drop1Ok && dropAllOk && onlyOk && picksOk && allOk
             results.add(
                 Result(
                     "🛡 유저의 명시적 해제·그룹 선택 의도 보존 — 해제 1장/모두·이 사진만·추천만·모두 남김(v1.8.5)",
                     ok,
                     "해제 1장→kept=${planDrop1.keptIds.sorted()}/해제=${planDrop1.droppedPickIds.sorted()} · " +
-                        "추천 1장 그룹 해제→kept=${planDropAll.keptIds.sorted()}/모두정리=${ReviewHistoryRules.isGroupAllDropped(g2.photoIds, planDropAll.keptIds, emptySet())} · " +
+                        "추천 1장 그룹 해제→kept=${planDropAll.keptIds.sorted()}/모두정리=${MemoryRecommendation.isAllDelete(g2.photoIds, planDropAll.keptIds, emptySet())} · " +
                         "이 사진만(4)→kept=${planOnly.keptIds.sorted()}/해제 추천=${planOnly.droppedPickIds.sorted()} · " +
-                        "추천만→kept=${planPicks.keptIds.sorted()}/후보 ${ReviewHistoryRules.cleanupCandidateIds(g1.photoIds, planPicks.keptIds, emptySet()).size}장 · " +
-                        "모두 남김→kept ${planAll.keptIds.size}장/후보 ${ReviewHistoryRules.cleanupCandidateIds(g1.photoIds, planAll.keptIds, emptySet()).size}장"
+                        "추천만→kept=${planPicks.keptIds.sorted()}/후보 ${MemoryRecommendation.deleteCandidates(g1.photoIds, planPicks.keptIds, emptySet()).size}장 · " +
+                        "모두 남김→kept ${planAll.keptIds.size}장/후보 ${MemoryRecommendation.deleteCandidates(g1.photoIds, planAll.keptIds, emptySet()).size}장"
                 )
             )
         }
@@ -2274,13 +2285,13 @@ object SelfCheck {
                 explicitDropIds = emptySet()
             )
             val ok = recomputeOk && plan.keptIds == setOf(4L, 5L, 6L, 7L, 8L) &&
-                ReviewHistoryRules.cleanupCandidateIds((1L..10L).toSet(), plan.keptIds, setOf(5L)) == listOf(1L, 2L, 3L, 9L, 10L)
+                MemoryRecommendation.deleteCandidates((1L..10L).toSet(), plan.keptIds, setOf(5L)) == listOf(1L, 2L, 3L, 9L, 10L)
             results.add(
                 Result(
                     "🛡 모드·추천 수 변경 재추천 정합성 — 검토·즐겨찾기만 유지하고 새 추천 컷 보호(v1.8.5)",
                     ok,
                     "재추천 kept=${recomputed.sorted()} · 새 추천(6·7·8)+보호(4·5)→kept=${plan.keptIds.sorted()} · " +
-                        "정리 후보=${ReviewHistoryRules.cleanupCandidateIds((1L..10L).toSet(), plan.keptIds, setOf(5L))}"
+                        "정리 후보=${MemoryRecommendation.deleteCandidates((1L..10L).toSet(), plan.keptIds, setOf(5L))}"
                 )
             )
         }
@@ -2292,7 +2303,7 @@ object SelfCheck {
             val fav = setOf(6L)
             val cands = MemoryRecommendation.deleteCandidates(groupIds, kept, fav)
             val candsOk = cands == listOf(4L, 5L, 7L, 8L)
-            val cands2 = ReviewHistoryRules.cleanupCandidateIds(groupIds, kept, fav)
+            val cands2 = MemoryRecommendation.deleteCandidates(groupIds, kept, fav)
             val cands2Ok = cands2 == cands
             // startDeleteIds(MEMORY) 와 같은 필터를 거쳐도 keptIds·즐겨찾기는 0건
             val remaining = (cands + kept + fav).filter { it !in fav && it !in kept }
@@ -2405,6 +2416,40 @@ object SelfCheck {
                     ok,
                     "왕복 drop=${back?.explicitDropIds}/reviewed=${back?.reviewedKeepIds} · v6 필드 없음→drop=${v6Old.explicitDropIds} · " +
                         "구 파일(kept 1·2)→자동 복구 kept=${plan.keptIds.sorted()}"
+                )
+            )
+        }
+
+        // 72) 🛡 v1.8.6 남김/정리 판정 단일화 — isKept·keptCount·deleteCandidateCount·deleteCandidates·isAllDelete가 같은 기준을 쓴다
+        run {
+            val group = (1L..8L).toList()
+            val kept = setOf(1L, 2L, 3L)
+            val fav = setOf(6L)
+            val keptIdOk = MemoryRecommendation.isKept(1L, kept, fav) && MemoryRecommendation.isKept(6L, kept, fav) &&
+                !MemoryRecommendation.isKept(4L, kept, fav) && !MemoryRecommendation.isKept(8L, emptySet(), emptySet())
+            val countsOk = MemoryRecommendation.keptCount(group, kept, fav) == 4 &&
+                MemoryRecommendation.deleteCandidateCount(group, kept, fav) == 4 &&
+                MemoryRecommendation.keptCount(group, kept, fav) + MemoryRecommendation.deleteCandidateCount(group, kept, fav) == group.size
+            val cands = MemoryRecommendation.deleteCandidates(group, kept, fav)
+            val candsOk = cands == listOf(4L, 5L, 7L, 8L) &&
+                cands == group.filter { !MemoryRecommendation.isKept(it, kept, fav) } &&
+                cands.none { MemoryRecommendation.isKept(it, kept, fav) }
+            // 모두 정리 상태 = 남긴 사진 0장 (isAllDelete ↔ keptCount == 0)
+            val allDelOk = MemoryRecommendation.isAllDelete(group, emptySet(), emptySet()) &&
+                MemoryRecommendation.keptCount(group, emptySet(), emptySet()) == 0 &&
+                !MemoryRecommendation.isAllDelete(group, kept, fav) &&
+                !MemoryRecommendation.isAllDelete(group, emptySet(), fav) &&
+                !MemoryRecommendation.isAllDelete(emptyList(), emptySet(), emptySet())
+            // '모두 남김'이면 정리 후보 0장
+            val allKeptOk = MemoryRecommendation.keptCount(group, group.toSet(), emptySet()) == 8 &&
+                MemoryRecommendation.deleteCandidateCount(group, group.toSet(), emptySet()) == 0
+            val ok = keptIdOk && countsOk && candsOk && allDelOk && allKeptOk
+            results.add(
+                Result(
+                    "🛡 남김/정리 판정 단일화 — isKept·keptCount·deleteCandidateCount·deleteCandidates·isAllDelete 동일 기준(v1.8.6)",
+                    ok,
+                    "isKept(남김 1·즐겨찾기 6·후보 4·없음 8)=$keptIdOk · kept ${MemoryRecommendation.keptCount(group, kept, fav)}장/후보 ${MemoryRecommendation.deleteCandidateCount(group, kept, fav)}장=$countsOk · " +
+                        "deleteCandidates=${cands}=$candsOk · 모두 정리 판정=$allDelOk · 모두 남김→후보 ${MemoryRecommendation.deleteCandidateCount(group, group.toSet(), emptySet())}장=$allKeptOk"
                 )
             )
         }

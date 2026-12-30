@@ -74,7 +74,7 @@ object PhotoGrouping {
     }
 
     /** 가로/세로 방향이 같은지. width/height가 0인 사진은 방향을 알 수 없으므로 통과시킨다. */
-    fun sameOrientation(aWidth: Int, aHeight: Int, bWidth: Int, bHeight: Int): Boolean {
+    private fun sameOrientation(aWidth: Int, aHeight: Int, bWidth: Int, bHeight: Int): Boolean {
         if (aWidth <= 0 || aHeight <= 0 || bWidth <= 0 || bHeight <= 0) return true
         return (aWidth >= aHeight) == (bWidth >= bHeight)
     }

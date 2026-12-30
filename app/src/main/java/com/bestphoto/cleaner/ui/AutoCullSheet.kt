@@ -76,167 +76,159 @@ internal fun AutoCullSheet(
     val deletePhotos = plan.deleteIds.mapNotNull { byId[it] }
     val favoriteCount = candidates.count { it.favorite }
 
-    Dialog(onDismissRequest = onDismiss) {
+    SheetScaffold(
+        onDismiss = onDismiss,
+        header = {
+            Text(
+                "✂️ 상위 N장만 남기기 · 미리보기",
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 17.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                title,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            AutoCull.Budget.entries.forEach { b ->
+                FilterChip(
+                    selected = budget == b,
+                    onClick = {
+                        budget = b
+                        plan = AutoCull.plan(candidates, b)
+                    },
+                    label = { Text(b.label, fontSize = 12.sp, maxLines = 1, softWrap = false) }
+                )
+            }
+        }
         Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 2.dp,
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    "✂️ 상위 N장만 남기기 · 미리보기",
+                    "💛 남길 ${plan.keepIds.size}장 (⭐ 즐겨찾기 ${favoriteCount}장 보호 포함) · 🧹 정리 후보 ${plan.deleteIds.size}장",
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    fontSize = 17.sp,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 2
                 )
                 Text(
-                    title,
+                    "확보 예상 ${formatBytes(plan.savedBytes)} · 탭해서 포함/제외를 바꿀 수 있어요",
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 2
                 )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    AutoCull.Budget.entries.forEach { b ->
-                        FilterChip(
-                            selected = budget == b,
-                            onClick = {
-                                budget = b
-                                plan = AutoCull.plan(candidates, b)
-                            },
-                            label = { Text(b.label, fontSize = 12.sp, maxLines = 1, softWrap = false) }
-                        )
-                    }
-                }
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Text(
-                            "💛 남길 ${plan.keepIds.size}장 (⭐ 즐겨찾기 ${favoriteCount}장 보호 포함) · 🧹 정리 후보 ${plan.deleteIds.size}장",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            maxLines = 2
-                        )
-                        Text(
-                            "확보 예상 ${formatBytes(plan.savedBytes)} · 탭해서 포함/제외를 바꿀 수 있어요",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            maxLines = 2
-                        )
-                    }
-                }
-                if (candidates.isEmpty()) {
+            }
+        }
+        if (candidates.isEmpty()) {
+            Text(
+                "분석된 사진이 없어요. 먼저 ✨ 추천 분석을 해 주세요.",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                item(span = { GridItemSpan(3) }) {
                     Text(
-                        "분석된 사진이 없어요. 먼저 ✨ 추천 분석을 해 주세요.",
-                        fontSize = 13.sp,
+                        "💛 남길 사진 ${keepPhotos.size}장 — 탭하면 정리 후보로 옮겨요 (⭐ 즐겨찾기는 보호)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(3),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 320.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        item(span = { GridItemSpan(3) }) {
-                            Text(
-                                "💛 남길 사진 ${keepPhotos.size}장 — 탭하면 정리 후보로 옮겨요 (⭐ 즐겨찾기는 보호)",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        gridItems(keepPhotos, key = { "ac-k-${it.photo.id}" }) { sp ->
-                            val fav = sp.photo.id in favoriteIds
-                            AutoCullTile(
-                                scored = sp,
-                                label = if (fav) "⭐ 보호" else "✓ 남김",
-                                labelBg = if (fav) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
-                                labelFg = if (fav) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onPrimary,
-                                onClick = { if (!fav) plan = AutoCull.toggle(candidates, plan, sp.photo.id) }
-                            )
-                        }
-                        item(span = { GridItemSpan(3) }) {
-                            Text(
-                                "🧹 정리 후보 ${deletePhotos.size}장 — 탭하면 남길 사진으로 옮겨요 · ${formatBytes(plan.savedBytes)}",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        gridItems(deletePhotos, key = { "ac-d-${it.photo.id}" }) { sp ->
-                            AutoCullTile(
-                                scored = sp,
-                                label = "🗑 정리",
-                                labelBg = MaterialTheme.colorScheme.error,
-                                labelFg = MaterialTheme.colorScheme.onError,
-                                onClick = { plan = AutoCull.toggle(candidates, plan, sp.photo.id) }
-                            )
-                        }
-                    }
                 }
-                Button(
-                    onClick = { onConfirm(plan.deleteIds) },
-                    enabled = plan.deleteIds.isNotEmpty(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 50.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError
+                gridItems(keepPhotos, key = { "ac-k-${it.photo.id}" }) { sp ->
+                    val fav = sp.photo.id in favoriteIds
+                    AutoCullTile(
+                        scored = sp,
+                        label = if (fav) "⭐ 보호" else "✓ 남김",
+                        labelBg = if (fav) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                        labelFg = if (fav) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onPrimary,
+                        onClick = { if (!fav) plan = AutoCull.toggle(candidates, plan, sp.photo.id) }
                     )
-                ) {
+                }
+                item(span = { GridItemSpan(3) }) {
                     Text(
-                        if (plan.deleteIds.isNotEmpty()) {
-                            "선택한 ${plan.deleteIds.size}장 30일 휴지통으로 보내기 · ${formatBytes(plan.savedBytes)}"
-                        } else {
-                            "정리할 사진이 없어요"
-                        },
+                        "🧹 정리 후보 ${deletePhotos.size}장 — 탭하면 남길 사진으로 옮겨요 · ${formatBytes(plan.savedBytes)}",
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Text(
-                    "확인하면 안드로이드 시스템 휴지통 확인창이 한 번 더 뜨고, ♻️ 휴지통 복원으로 30일 안에 되돌릴 수 있어요.",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    lineHeight = 15.sp
-                )
-                OutlinedButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp)
-                ) {
-                    Text("취소", fontWeight = FontWeight.Bold)
+                gridItems(deletePhotos, key = { "ac-d-${it.photo.id}" }) { sp ->
+                    AutoCullTile(
+                        scored = sp,
+                        label = "🗑 정리",
+                        labelBg = MaterialTheme.colorScheme.error,
+                        labelFg = MaterialTheme.colorScheme.onError,
+                        onClick = { plan = AutoCull.toggle(candidates, plan, sp.photo.id) }
+                    )
                 }
             }
+        }
+        Button(
+            onClick = { onConfirm(plan.deleteIds) },
+            enabled = plan.deleteIds.isNotEmpty(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 50.dp),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.error,
+                contentColor = MaterialTheme.colorScheme.onError
+            )
+        ) {
+            Text(
+                if (plan.deleteIds.isNotEmpty()) {
+                    "선택한 ${plan.deleteIds.size}장 30일 휴지통으로 보내기 · ${formatBytes(plan.savedBytes)}"
+                } else {
+                    "정리할 사진이 없어요"
+                },
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            "확인하면 안드로이드 시스템 휴지통 확인창이 한 번 더 뜨고, ♻️ 휴지통 복원으로 30일 안에 되돌릴 수 있어요.",
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            lineHeight = 15.sp
+        )
+        OutlinedButton(
+            onClick = onDismiss,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp),
+            shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp)
+        ) {
+            Text("취소", fontWeight = FontWeight.Bold)
         }
     }
 }

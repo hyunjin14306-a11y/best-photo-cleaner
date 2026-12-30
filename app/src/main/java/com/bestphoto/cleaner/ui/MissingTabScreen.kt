@@ -683,262 +683,249 @@ private fun MissingPhotoViewer(
         }
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background
-        ) {
-            Column(
+        val current = items.getOrNull(pagerState.currentPage) ?: items.first()
+        val photo = current.photo
+        val favorite = photo.id in favoriteIds
+        val kept = photo.id in keptIds
+        val included = photo.id in includedIds
+        val excludedFolder = current.reason == MissingReason.EXCLUDED_FOLDER || photo.bucketName in excludedBuckets
+
+    SheetScaffold(
+        onDismiss = onDismiss,
+        fullScreen = true,
+        header = {
+            Row(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .safeDrawingPadding()
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                val current = items.getOrNull(pagerState.currentPage) ?: items.first()
-                val photo = current.photo
-                val favorite = photo.id in favoriteIds
-                val kept = photo.id in keptIds
-                val included = photo.id in includedIds
-                val excludedFolder = current.reason == MissingReason.EXCLUDED_FOLDER || photo.bucketName in excludedBuckets
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onDismiss) {
-                        Text("✕", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Text(
-                        MissingGridRules.viewerCounter(pagerState.currentPage, items.size),
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(Modifier.size(48.dp))
+                IconButton(onClick = onDismiss) {
+                    Text("✕", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 }
+                Text(
+                    MissingGridRules.viewerCounter(pagerState.currentPage, items.size),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.size(48.dp))
+            }
+        },
+    ) {
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        ) { page ->
+            val p = items[page].photo
+            ZoomablePhoto(uri = p.uri, contentDescription = p.displayName)
+        }
 
-                HorizontalPager(
-                    state = pagerState,
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 330.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                photo.displayName,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                buildString {
+                    append(formatDate(photo.dateTakenMs))
+                    append(" · ")
+                    append(formatBytes(photo.sizeBytes))
+                    if (photo.width > 0 && photo.height > 0) append(" · ${photo.width}×${photo.height}")
+                },
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                "📁 ${photo.bucketName}",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    buildString {
+                        append("${current.reason.icon} 빠진 사유: ${current.reason.label}")
+                        append(" — ")
+                        append(missingReasonNote(current.reason))
+                        if (included) append(" · 📌 정리 대상에 포함됨")
+                        if (kept) append(" · 🙆 남김(보관)")
+                        if (favorite) append(" · ⭐ 즐겨찾기 보호 중")
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    lineHeight = 17.sp,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { scope.launch { pagerState.animateScrollToPage(pagerState.currentPage - 1) } },
+                    enabled = MissingGridRules.canViewerPrev(pagerState.currentPage),
                     modifier = Modifier
-                        .fillMaxWidth()
                         .weight(1f)
-                ) { page ->
-                    val p = items[page].photo
-                    ZoomablePhoto(uri = p.uri, contentDescription = p.displayName)
+                        .heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("◀ 이전", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
                 }
-
-                Column(
+                OutlinedButton(
+                    onClick = { scope.launch { pagerState.animateScrollToPage(pagerState.currentPage + 1) } },
+                    enabled = MissingGridRules.canViewerNext(pagerState.currentPage, items.size),
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 330.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .weight(1f)
+                        .heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("다음 ▶", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
+                }
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                // 🗑 v1.8.3 바로 정리 — 수동 정리 큐를 거치지 않고 최종 검토 → OS 30일 휴지통 (⭐ 즐겨찾기는 보호 중이라 버튼을 띄우지 않는다)
+                if (!favorite) {
+                    Button(
+                        onClick = { onDelete(photo) },
+                        modifier = Modifier.heightIn(min = 46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        )
+                    ) {
+                        Text(
+                            "🗑 이 사진 정리",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+                if (included) {
+                    OutlinedButton(
+                        onClick = { onExcludeIncluded(photo.id) },
+                        modifier = Modifier.heightIn(min = 46.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            "📌 정리 대상에서 빼기",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                } else {
+                    Button(
+                        onClick = { onInclude(photo.id) },
+                        enabled = photo.bucketName !in excludedBuckets && !favorite,
+                        modifier = Modifier.heightIn(min = 46.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            "📌 정리 대상에 포함",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = { onFavorite(photo.id) },
+                    enabled = !favorite,
+                    modifier = Modifier.heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(12.dp)
                 ) {
                     Text(
-                        photo.displayName,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 15.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        buildString {
-                            append(formatDate(photo.dateTakenMs))
-                            append(" · ")
-                            append(formatBytes(photo.sizeBytes))
-                            if (photo.width > 0 && photo.height > 0) append(" · ${photo.width}×${photo.height}")
-                        },
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        if (favorite) "⭐ 즐겨찾기 ✓" else "⭐ 즐겨찾기",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        softWrap = false
                     )
+                }
+                OutlinedButton(
+                    onClick = { onKeep(photo.id) },
+                    modifier = Modifier.heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
                     Text(
-                        "📁 ${photo.bucketName}",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        "🙆 보관(남김)",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        softWrap = false
                     )
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.fillMaxWidth()
+                }
+                // 🗜 v1.8.2 보고 있는 사진 바로 JPG 용량 최적화
+                OutlinedButton(
+                    onClick = { onOptimize(photo.id) },
+                    modifier = Modifier.heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        "🗜 JPG 최적화",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                if (excludedFolder && photo.bucketName in excludedBuckets) {
+                    OutlinedButton(
+                        onClick = { onUnexcludeBucket(photo.bucketName) },
+                        modifier = Modifier.heightIn(min = 46.dp),
+                        shape = RoundedCornerShape(12.dp)
                     ) {
                         Text(
-                            buildString {
-                                append("${current.reason.icon} 빠진 사유: ${current.reason.label}")
-                                append(" — ")
-                                append(missingReasonNote(current.reason))
-                                if (included) append(" · 📌 정리 대상에 포함됨")
-                                if (kept) append(" · 🙆 남김(보관)")
-                                if (favorite) append(" · ⭐ 즐겨찾기 보호 중")
-                            },
-                            fontSize = 12.sp,
+                            "🔓 '${photo.bucketName}' 제외 해제",
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            lineHeight = 17.sp,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = { scope.launch { pagerState.animateScrollToPage(pagerState.currentPage - 1) } },
-                            enabled = MissingGridRules.canViewerPrev(pagerState.currentPage),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 46.dp),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("◀ 이전", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
-                        }
-                        OutlinedButton(
-                            onClick = { scope.launch { pagerState.animateScrollToPage(pagerState.currentPage + 1) } },
-                            enabled = MissingGridRules.canViewerNext(pagerState.currentPage, items.size),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 46.dp),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("다음 ▶", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
-                        }
-                    }
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        // 🗑 v1.8.3 바로 정리 — 수동 정리 큐를 거치지 않고 최종 검토 → OS 30일 휴지통 (⭐ 즐겨찾기는 보호 중이라 버튼을 띄우지 않는다)
-                        if (!favorite) {
-                            Button(
-                                onClick = { onDelete(photo) },
-                                modifier = Modifier.heightIn(min = 46.dp),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.error,
-                                    contentColor = MaterialTheme.colorScheme.onError
-                                )
-                            ) {
-                                Text(
-                                    "🗑 이 사진 정리",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                        if (included) {
-                            OutlinedButton(
-                                onClick = { onExcludeIncluded(photo.id) },
-                                modifier = Modifier.heightIn(min = 46.dp),
-                                shape = RoundedCornerShape(12.dp)
-                            ) {
-                                Text(
-                                    "📌 정리 대상에서 빼기",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        } else {
-                            Button(
-                                onClick = { onInclude(photo.id) },
-                                enabled = photo.bucketName !in excludedBuckets && !favorite,
-                                modifier = Modifier.heightIn(min = 46.dp),
-                                shape = RoundedCornerShape(12.dp)
-                            ) {
-                                Text(
-                                    "📌 정리 대상에 포함",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = { onFavorite(photo.id) },
-                            enabled = !favorite,
-                            modifier = Modifier.heightIn(min = 46.dp),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text(
-                                if (favorite) "⭐ 즐겨찾기 ✓" else "⭐ 즐겨찾기",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = { onKeep(photo.id) },
-                            modifier = Modifier.heightIn(min = 46.dp),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text(
-                                "🙆 보관(남김)",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                        // 🗜 v1.8.2 보고 있는 사진 바로 JPG 용량 최적화
-                        OutlinedButton(
-                            onClick = { onOptimize(photo.id) },
-                            modifier = Modifier.heightIn(min = 46.dp),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text(
-                                "🗜 JPG 최적화",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                        if (excludedFolder && photo.bucketName in excludedBuckets) {
-                            OutlinedButton(
-                                onClick = { onUnexcludeBucket(photo.bucketName) },
-                                modifier = Modifier.heightIn(min = 46.dp),
-                                shape = RoundedCornerShape(12.dp)
-                            ) {
-                                Text(
-                                    "🔓 '${photo.bucketName}' 제외 해제",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                    }
-                    if (excludedFolder) {
-                        Text(
-                            "🚫 제외 폴더로 설정된 사진이에요. '🗑 이 사진 정리'를 누르면 이 사진만 바로 30일 휴지통으로 옮겨요(폴더 제외 설정은 그대로 유지). " +
-                                "'🔓 제외 해제'를 누르면 폴더 전체를 다시 정리 대상에 넣을 수 있어요.",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            lineHeight = 15.sp
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
+            }
+            if (excludedFolder) {
+                Text(
+                    "🚫 제외 폴더로 설정된 사진이에요. '🗑 이 사진 정리'를 누르면 이 사진만 바로 30일 휴지통으로 옮겨요(폴더 제외 설정은 그대로 유지). " +
+                        "'🔓 제외 해제'를 누르면 폴더 전체를 다시 정리 대상에 넣을 수 있어요.",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 15.sp
+                )
             }
         }
     }

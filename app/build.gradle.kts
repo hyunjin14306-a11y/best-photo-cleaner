@@ -12,8 +12,8 @@ android {
         applicationId = "com.bestphoto.cleaner"
         minSdk = 26
         targetSdk = 35
-        versionCode = 17
-        versionName = "1.8.5"
+        versionCode = 18
+        versionName = "1.8.6"
         vectorDrawables {
             useSupportLibrary = true
         }
@@ -28,11 +28,16 @@ android {
             isMinifyEnabled = false
         }
         release {
-            isMinifyEnabled = false
+            // 🪶 v1.8.6 경량화 — R8 코드 축소·난독화 + 미사용 리소스 제거
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // 덮어쓰기 업데이트 호환: v1.8.5(debug 빌드)와 같은 debug keystore 로 서명한다
+            // (빌드 시 -Duser.home=/workspace → /workspace/.android/debug.keystore, CN=Android Debug, SHA-256 c5cb25c8…76f8d4)
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
@@ -52,6 +57,8 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            // 네트워크 권한 0개(완전 오프라인) — Coil 이 따라온 okhttp 의 공개 접미사 목록(41KB)은 쓰이지 않는다
+            excludes += "okhttp3/internal/publicsuffix/*"
         }
     }
 }

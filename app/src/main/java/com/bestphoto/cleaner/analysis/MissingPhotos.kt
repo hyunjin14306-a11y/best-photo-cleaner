@@ -193,15 +193,4 @@ object MissingDirectRules {
         val set = deletedIds.toSet()
         return DirectState(keptIds - set, queueIds - set, selectedIds - set)
     }
-
-    /**
-     * 정리(regroup) 뒤에도 갤러리에 남아 있는 사진의 '남김'(keptIds)은 유지한다.
-     * (v1.8.0~v1.8.2는 그룹에 속한 사진만 keptIds를 남겨, 빠진 사진·제외 폴더에서 누른 '남김'이 regroup 때 사라졌다)
-     */
-    fun preservedKeptIds(keptIds: Set<Long>, stillExistingIds: Set<Long>, favoriteIds: Set<Long>): Set<Long> {
-        val out = HashSet<Long>()
-        for (id in keptIds) if (id in stillExistingIds) out.add(id)
-        for (id in favoriteIds) if (id in stillExistingIds) out.add(id)
-        return out
-    }
 }

@@ -86,7 +86,7 @@ object PhotoSessions {
     }
 
     /** 세션의 대표 장소 라벨 — GPS가 있는 첫 사진 기준(없으면 "시간대 묶음", 해외 등은 "위치 정보 있음") */
-    fun placeLabelOf(latLon: List<Pair<Double?, Double?>>): String {
+    private fun placeLabelOf(latLon: List<Pair<Double?, Double?>>): String {
         for ((lat, lon) in latLon) {
             val loc = PlaceLabeler.sanitize(lat, lon) ?: continue
             return PlaceLabeler.labelFor(loc.first, loc.second)

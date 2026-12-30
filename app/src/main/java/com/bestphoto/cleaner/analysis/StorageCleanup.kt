@@ -24,7 +24,7 @@ object StorageCleanup {
     }
 
     /** 촬영 시각이 [minAgeDays]일 이상 지났는지 (시각이 없으면 false) */
-    fun isOlderThan(p: GalleryPhoto, nowMs: Long, minAgeDays: Int): Boolean =
+    private fun isOlderThan(p: GalleryPhoto, nowMs: Long, minAgeDays: Int): Boolean =
         p.dateTakenMs > 0L && nowMs - p.dateTakenMs >= minAgeDays * DAY_MS
 
     fun oldScreenshots(

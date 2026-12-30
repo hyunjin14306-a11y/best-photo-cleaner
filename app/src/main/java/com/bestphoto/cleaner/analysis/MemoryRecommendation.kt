@@ -17,6 +17,17 @@ object MemoryRecommendation {
     }
 
     /**
+     * 🛡 남김/정리 판정의 단일 기준 — 남기기로 고른 사진([keptIds])이거나 ⭐ 즐겨찾기면 남김.
+     * UI 배지·개수·문구·삭제 후보·ViewModel 이 모두 이 함수 하나를 거친다(판정이 두 곳에서 갈라지지 않게).
+     */
+    fun isKept(photoId: Long, keptIds: Set<Long>, favoriteIds: Set<Long>): Boolean =
+        photoId in keptIds || photoId in favoriteIds
+
+    /** 그룹 사진들 중 남긴 사진 수 — [isKept] 단일 기준 */
+    fun keptCount(groupIds: Collection<Long>, keptIds: Set<Long>, favoriteIds: Set<Long>): Int =
+        groupIds.count { isKept(it, keptIds, favoriteIds) }
+
+    /**
      * 그룹 사진들 중 실제로 정리(삭제) 대상이 되는 id 목록.
      * 남기기로 고른 사진([keptIds])과 즐겨찾기([favoriteIds])는 절대 포함하지 않는다.
      */
@@ -24,7 +35,11 @@ object MemoryRecommendation {
         groupIds: Collection<Long>,
         keptIds: Set<Long>,
         favoriteIds: Set<Long>
-    ): List<Long> = groupIds.filter { it !in keptIds && it !in favoriteIds }
+    ): List<Long> = groupIds.filter { !isKept(it, keptIds, favoriteIds) }
+
+    /** 그룹 사진들 중 정리 후보(삭제 대상) 장수 — [deleteCandidates] 단일 기준 */
+    fun deleteCandidateCount(groupIds: Collection<Long>, keptIds: Set<Long>, favoriteIds: Set<Long>): Int =
+        groupIds.count { !isKept(it, keptIds, favoriteIds) }
 
     /**
      * '이 사진만 남기기' / '추천 컷만 남기기'를 눌렀을 때 남길 id 집합.
@@ -87,5 +102,5 @@ object MemoryRecommendation {
 
     /** 🛡 v1.8.5 그룹의 모든 사진이 정리 대상인지 — 이 경우엔 '직접 고르는 중' 대신 솔직한 경고 문구를 보여 준다 */
     fun isAllDelete(groupIds: Collection<Long>, keptIds: Set<Long>, favoriteIds: Set<Long>): Boolean =
-        groupIds.isNotEmpty() && groupIds.none { it in keptIds || it in favoriteIds }
+        groupIds.isNotEmpty() && groupIds.none { isKept(it, keptIds, favoriteIds) }
 }
