@@ -142,4 +142,29 @@ object SwipeUndoRules {
             favoriteIds = if (entry.prevFavorite) snapshot.favoriteIds + id else snapshot.favoriteIds - id
         )
     }
+
+    // ── 🛡 v1.8.8 스와이프와 '✨ 추천(메모리)' 탭 검토 기록의 경계 ─────────────────────────
+    // reviewedKeepIds·explicitDropIds 는 메모리 탭 그룹(나들이 세션·비슷한 사진)의 사진별 검토 기록이다.
+    // 타임라인 스와이프(origin=TIMELINE)는 timelineSelectedIds 만 바꿔야 한다.
+    // (v1.8.5~1.8.7은 타임라인 스와이프 '정리'도 explicitDropIds 에 더해, 메모리 탭의 추천 컷 보호를 풀고
+    //  보지도 않은 세션이 '모두 정리 대상'으로 바뀌는 원인이 됐다)
+
+    /** 이 스와이프가 메모리 탭 검토 기록(reviewedKeepIds·explicitDropIds)을 바꿔도 되는지 */
+    fun touchesMemoryReview(origin: SwipeOrigin): Boolean = origin == SwipeOrigin.MEMORY
+
+    /** 스와이프 뒤 explicitDropIds — MEMORY 출신일 때만 바꾸고, 타임라인 스와이프는 그대로 둔다 */
+    fun dropsAfter(explicitDropIds: Set<Long>, origin: SwipeOrigin, photoId: Long, keepNow: Boolean): Set<Long> =
+        when {
+            !touchesMemoryReview(origin) -> explicitDropIds
+            keepNow -> explicitDropIds - photoId
+            else -> explicitDropIds + photoId
+        }
+
+    /** 되돌리기(undo) 뒤 explicitDropIds — 원래 스와이프의 출처(origin) 기준으로만 되돌린다 */
+    fun dropsAfterUndo(explicitDropIds: Set<Long>, origin: SwipeOrigin, photoId: Long, prevKept: Boolean): Set<Long> =
+        when {
+            !touchesMemoryReview(origin) -> explicitDropIds
+            prevKept -> explicitDropIds - photoId
+            else -> explicitDropIds + photoId
+        }
 }

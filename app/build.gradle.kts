@@ -12,8 +12,8 @@ android {
         applicationId = "com.bestphoto.cleaner"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "1.8.7"
+        versionCode = 20
+        versionName = "1.8.8"
         vectorDrawables {
             useSupportLibrary = true
         }
@@ -52,6 +52,8 @@ android {
 
     buildFeatures {
         compose = true
+        // 🏷 v1.8.8 — 화면 상단 버전 배지가 BuildConfig.VERSION_NAME(빌드 설정의 versionName)을 그대로 읽는다 (하드코딩 금지)
+        buildConfig = true
     }
 
     packaging {

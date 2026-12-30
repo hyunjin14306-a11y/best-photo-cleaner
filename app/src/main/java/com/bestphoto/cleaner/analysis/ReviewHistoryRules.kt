@@ -40,18 +40,26 @@ object ReviewHistoryRules {
         return out
     }
 
-    /** 삭제 완료 직후 상태 — 남은 사진의 keptIds·reviewedKeepIds에 살아남은 형제를 더하고 삭제분을 뺀다 */
+    /**
+     * 삭제 완료 직후 상태 — 남은 사진의 keptIds·reviewedKeepIds에 살아남은 형제를 더하고 삭제분을 뺀다.
+     *
+     * 🛡 v1.8.8 — [explicitDropIds] 의 사진(유저가 명시적으로 '정리 대상'으로 둔 사진)은 자동 보호에서 뺀다.
+     * v1.8.4~1.8.7은 그 사진까지 keptIds·reviewedKeepIds 에 넣어 같은 사진이 reviewedKeepIds(보호)와
+     * explicitDropIds(정리 대상)에 동시에 있는 모순 상태가 됐고, 다음 regroup 의 keptAfterRegroupV2 에서
+     * '해제 우선' 규칙 때문에 보호가 곧바로 취소됐다. keptAfterRegroupV2 와 같은 규칙(명시적 해제 우선)을 적용한다.
+     */
     fun afterFinishDelete(
         keptIds: Set<Long>,
         reviewedKeepIds: Set<Long>,
         deletedIds: Collection<Long>,
         groupPhotoIds: List<Set<Long>>,
-        remainingIds: Set<Long>
+        remainingIds: Set<Long>,
+        explicitDropIds: Set<Long> = emptySet()
     ): ReviewKeepState {
         val deleted = deletedIds.toSet()
-        val siblings = survivingSiblings(deleted, groupPhotoIds, remainingIds)
-        val kept = ((keptIds - deleted) + siblings).filterTo(HashSet()) { it in remainingIds }
-        val reviewed = ((reviewedKeepIds - deleted) + siblings).filterTo(HashSet()) { it in remainingIds }
+        val siblings = survivingSiblings(deleted, groupPhotoIds, remainingIds) - explicitDropIds
+        val kept = ((keptIds - deleted) + siblings).filterTo(HashSet()) { it in remainingIds && it !in explicitDropIds }
+        val reviewed = ((reviewedKeepIds - deleted) + siblings).filterTo(HashSet()) { it in remainingIds && it !in explicitDropIds }
         return ReviewKeepState(kept, reviewed)
     }
 

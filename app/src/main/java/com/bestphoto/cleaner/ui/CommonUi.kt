@@ -454,12 +454,14 @@ private fun clampZoomOffset(offset: Offset, scale: Float, container: IntSize): O
 }
 
 internal fun formatBytes(bytes: Long): String {
-    if (bytes <= 0L) return "0 B"
+    // 🩹 v1.8.8 — 숫자와 단위 사이를 줄바꿈 없는 공백(NBSP)으로 묶어 '10.37\nGB'처럼 갈라지지 않게 한다.
+    // (v1.8.7은 하단 CTA 한 곳만 바꿨는데, 카드·시트·다른 버튼 등 모든 formatBytes 표시에 똑같이 적용되도록 원천 수정)
+    if (bytes <= 0L) return "0\u00A0B"
     val kb = bytes / 1024.0
-    if (kb < 1024.0) return String.format(Locale.US, "%.0f KB", kb)
+    if (kb < 1024.0) return String.format(Locale.US, "%.0f\u00A0KB", kb)
     val mb = kb / 1024.0
-    if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
-    return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+    if (mb < 1024.0) return String.format(Locale.US, "%.1f\u00A0MB", mb)
+    return String.format(Locale.US, "%.2f\u00A0GB", mb / 1024.0)
 }
 
 internal fun formatDate(ms: Long): String {

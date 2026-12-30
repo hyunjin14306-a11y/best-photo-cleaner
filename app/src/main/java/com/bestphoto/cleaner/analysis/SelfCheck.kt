@@ -1,6 +1,7 @@
 package com.bestphoto.cleaner.analysis
 
 import android.net.Uri
+import com.bestphoto.cleaner.data.AppVersion
 import com.bestphoto.cleaner.data.CachedFeature
 import com.bestphoto.cleaner.data.FastScrollMath
 import com.bestphoto.cleaner.data.GalleryVideo
@@ -1695,13 +1696,16 @@ object SelfCheck {
             val repOk = rep.converted == 2 && rep.skipped == 2 && rep.failed == 1 &&
                 rep.originalBytes == 7_000_000L && rep.savedBytes == 4_800_000L && rep.percent == 69
             val sumText = JpgOptimizeRules.summaryText(rep)
-            val sumOk = sumText == "변환 완료 2장 · 건너뜀 2장 · 실패 1장 · 총 절감 4.6 MB (69%)"
+            // 🩹 v1.8.8 — 숫자·단위 사이는 줄바꿈 없는 공백(NBSP)이라 '10.37 GB'가 두 줄로 갈라지지 않는다
+            val sumOk = sumText == "변환 완료 2장 · 건너뜀 2장 · 실패 1장 · 총 절감 4.6\u00A0MB (69%)"
             val gbRep = JpgOptimizeReport(10, 0, 1, 3_000_000_000L, 1_342_177_280L)
             val gbText = JpgOptimizeRules.summaryText(gbRep)
-            val gbOk = gbText == "변환 완료 10장 · 건너뜀 0장 · 실패 1장 · 총 절감 1.25 GB (45%)"
+            val gbOk = gbText == "변환 완료 10장 · 건너뜀 0장 · 실패 1장 · 총 절감 1.25\u00A0GB (45%)"
             val progText = JpgOptimizeRules.progressText(3, 10, 1_258_291L)
-            val progOk = progText == "3 / 10장 · 현재 절감 1.2 MB"
-            val ok = boundary && below && bigger && zero && pct && repOk && sumOk && gbOk && progOk
+            val progOk = progText == "3 / 10장 · 현재 절감 1.2\u00A0MB"
+            val nbspOk = !sumText.contains("4.6 MB") && !gbText.contains("1.25 GB") && !progText.contains("1.2 MB") &&
+                JpgOptimizeRules.formatSaved(0L) == "0\u00A0MB"
+            val ok = boundary && below && bigger && zero && pct && repOk && sumOk && gbOk && progOk && nbspOk
             results.add(
                 Result(
                     "🗜 JPG 절감 가드 3% 계약·완료 리포트·진행 문구(v1.8.2)",
@@ -2450,6 +2454,99 @@ object SelfCheck {
                     ok,
                     "isKept(남김 1·즐겨찾기 6·후보 4·없음 8)=$keptIdOk · kept ${MemoryRecommendation.keptCount(group, kept, fav)}장/후보 ${MemoryRecommendation.deleteCandidateCount(group, kept, fav)}장=$countsOk · " +
                         "deleteCandidates=${cands}=$candsOk · 모두 정리 판정=$allDelOk · 모두 남김→후보 ${MemoryRecommendation.deleteCandidateCount(group, group.toSet(), emptySet())}장=$allKeptOk"
+                )
+            )
+        }
+
+        // 73) 🛡 v1.8.8 타임라인 스와이프 DELETE 는 메모리 탭 explicitDropIds·reviewedKeepIds 를 건드리지 않는다
+        run {
+            val snap = SwipeUndoRules.Snapshot(keptIds = setOf(1L), timelineSelectedIds = emptySet(), favoriteIds = emptySet())
+            // 타임라인 스와이프 '정리' — 타임라인 선택만 늘고 keptIds 는 그대로(원래 규칙)
+            val tlDel = SwipeUndoRules.apply(snap, 1L, SwipeOrigin.TIMELINE, SwipeAction.DELETE)
+            val tlOk = tlDel != null && tlDel.first.timelineSelectedIds == setOf(1L) && tlDel.first.keptIds == setOf(1L)
+            // 🛡 v1.8.8 경계: 타임라인 출신은 메모리 탭 검토 기록을 바꾸지 않는다
+            val dropBefore = setOf(2L, 3L, 4L)
+            val tlTouches = SwipeUndoRules.touchesMemoryReview(SwipeOrigin.TIMELINE)
+            val memTouches = SwipeUndoRules.touchesMemoryReview(SwipeOrigin.MEMORY)
+            val tlDropAfter = SwipeUndoRules.dropsAfter(dropBefore, SwipeOrigin.TIMELINE, 1L, keepNow = false)
+            val tlDropUndo = SwipeUndoRules.dropsAfterUndo(dropBefore, SwipeOrigin.TIMELINE, 1L, prevKept = false)
+            val memDropDel = SwipeUndoRules.dropsAfter(dropBefore, SwipeOrigin.MEMORY, 1L, keepNow = false)
+            val memDropKeep = SwipeUndoRules.dropsAfter(memDropDel, SwipeOrigin.MEMORY, 1L, keepNow = true)
+            val memDropUndo = SwipeUndoRules.dropsAfterUndo(memDropDel, SwipeOrigin.MEMORY, 1L, prevKept = true)
+            // 재현: 4장 세션 (추천 1=남김, 2·3·4=정리 대상). 타임라인 스와이프 '정리'가 1까지 drop 에 넣으면(pick 1이 해제 무시)
+            // 추천 1이 정리 대상으로 떨어진 채 kept 0장 → '모두 정리 대상' 경고가 엉뚱하게 뜸
+            val ids = setOf(1L, 2L, 3L, 4L)
+            val g = listOf(ReviewHistoryRules.GroupPicks(ids, setOf(1L)))
+            val oldBug = ReviewHistoryRules.keptAfterRegroupV2(setOf(1L), emptySet(), ids, g, explicitDropIds = setOf(1L, 2L, 3L, 4L))
+            val oldAllDropped = MemoryRecommendation.isAllDelete(ids, oldBug.keptIds, emptySet())
+            val fixed = ReviewHistoryRules.keptAfterRegroupV2(setOf(1L), emptySet(), ids, g, explicitDropIds = tlDropAfter)
+            val fixedOk = fixed.keptIds == setOf(1L) && fixed.protectedPickIds == setOf(1L) && !MemoryRecommendation.isAllDelete(ids, fixed.keptIds, emptySet())
+            val ok = tlOk && !tlTouches && memTouches && tlDropAfter == dropBefore && tlDropUndo == dropBefore &&
+                memDropDel == setOf(1L, 2L, 3L, 4L) && memDropKeep == dropBefore && memDropUndo == dropBefore &&
+                oldAllDropped && fixedOk
+            results.add(
+                Result(
+                    "🛡 타임라인 스와이프가 메모리 탭 추천 보호를 풀지 않는다 — cross-tab explicitDropIds 누수 수정(v1.8.8)",
+                    ok,
+                    "타임라인 정리→선택=${tlDel?.first?.timelineSelectedIds}/kept=${tlDel?.first?.keptIds} · 검토기록 변경=${tlTouches}(false)/${memTouches} · "
+                        + "타임라인 drop=${tlDropAfter.sorted()}/undo=${tlDropUndo.sorted()} · 메모리 정리 drop=${memDropDel.sorted()}→남김 ${memDropKeep.sorted()}→undo ${memDropUndo.sorted()} · "
+                        + "예전(1까지 drop) kept=${oldBug.keptIds}→모두정리=$oldAllDropped · 고친 뒤 kept=${fixed.keptIds.sorted()}·추천보호=${fixed.protectedPickIds.sorted()}"
+                )
+            )
+        }
+
+        // 74) 🛡 v1.8.8 afterFinishDelete — 명시적 정리 대상은 생존 형제 자동 보호에서 제외(모순 상태 제거)
+        run {
+            val ids = setOf(1L, 2L, 3L, 4L)
+            val groups = listOf(ids)
+            // 4장 세션: 추천 1=남김(reviewed), 2·3·4=명시적 정리 대상. 타임라인에서 1만 삭제
+            val after = ReviewHistoryRules.afterFinishDelete(
+                keptIds = setOf(1L), reviewedKeepIds = setOf(1L), deletedIds = listOf(1L),
+                groupPhotoIds = groups, remainingIds = setOf(2L, 3L, 4L), explicitDropIds = setOf(2L, 3L, 4L)
+            )
+            val noOverlap = after.keptIds.intersect(setOf(2L, 3L, 4L)).isEmpty() && after.reviewedKeepIds.intersect(setOf(2L, 3L, 4L)).isEmpty()
+            // 예전 경로(명시적 해제 무시)는 reviewed·drop 에 같은 사진이 겹쳐 곧바로 regroup 에서 보호가 취소되는 모순 상태였다
+            val old = ReviewHistoryRules.afterFinishDelete(
+                keptIds = setOf(1L), reviewedKeepIds = setOf(1L), deletedIds = listOf(1L),
+                groupPhotoIds = groups, remainingIds = setOf(2L, 3L, 4L)
+            )
+            val oldOverlap = old.reviewedKeepIds.intersect(setOf(2L, 3L, 4L)).size
+            // 고친 경로는 다음 regroup 뒤에도 같은 상태로 안정(재계산해도 뒤집히지 않음)
+            val regrouped = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = after.reviewedKeepIds, favoriteIds = emptySet(), existingIds = setOf(2L, 3L, 4L),
+                groups = listOf(ReviewHistoryRules.GroupPicks(setOf(2L, 3L, 4L), setOf(2L))), explicitDropIds = setOf(2L, 3L, 4L)
+            )
+            val stable = regrouped.keptIds.isEmpty() && MemoryRecommendation.deleteCandidates(setOf(2L, 3L, 4L), after.keptIds, emptySet()) == listOf(2L, 3L, 4L)
+            // 명시적 해제가 아닌 생존 형제(2·3)는 예전처럼 자동 보호되고, 명시적 해제(4)만 남는다
+            val mixed = ReviewHistoryRules.afterFinishDelete(
+                keptIds = setOf(1L), reviewedKeepIds = setOf(1L), deletedIds = listOf(1L),
+                groupPhotoIds = groups, remainingIds = setOf(2L, 3L, 4L), explicitDropIds = setOf(4L)
+            )
+            val mixedOk = mixed.keptIds == setOf(2L, 3L) && mixed.reviewedKeepIds == setOf(2L, 3L) &&
+                MemoryRecommendation.deleteCandidates(setOf(2L, 3L, 4L), mixed.keptIds, emptySet()) == listOf(4L)
+            val ok = noOverlap && oldOverlap == 3 && stable && mixedOk
+            results.add(
+                Result(
+                    "🛡 삭제 후 생존 형제 보호가 명시적 정리 대상(explicitDropIds)과 겹치지 않는다 — 모순 상태 제거(v1.8.8)",
+                    ok,
+                    "고친 뒤 kept=${after.keptIds}/reviewed=${after.reviewedKeepIds} (겹침 0=$noOverlap) · 예전 reviewed∩drop=${oldOverlap}장(모순) · "
+                        + "regroup 뒤 kept=${regrouped.keptIds} 안정=$stable · 해제 4만 있을 때 형제 kept=${mixed.keptIds}/정리후보=${MemoryRecommendation.deleteCandidates(setOf(2L, 3L, 4L), mixed.keptIds, emptySet())}"
+                )
+            )
+        }
+
+        // 75) 🏷 v1.8.8 버전 배지 문구 — BuildConfig.VERSION_NAME 을 'v1.8.8' 형태로
+        run {
+            val b1 = AppVersion.badge("1.8.8")
+            val b2 = AppVersion.badge("v1.8.8")
+            val b3 = AppVersion.badge("  1.8.8  ")
+            val b4 = AppVersion.badge("")
+            val ok = b1 == "v1.8.8" && b2 == "v1.8.8" && b3 == "v1.8.8" && b4 == "v?"
+            results.add(
+                Result(
+                    "🏷 앱 버전 배지 문구 — 'v1.8.8' 형태로 표시(v1.8.8)",
+                    ok,
+                    "badge(1.8.8)='$b1' · badge(v1.8.8)='$b2' · 공백 제거='$b3' · 빈 값='$b4'"
                 )
             )
         }

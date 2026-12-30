@@ -1498,13 +1498,18 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
         val (next, entry) = result
         val keepNow = action != SwipeAction.DELETE
+        // 🛡 v1.8.8 — reviewedKeepIds·explicitDropIds 는 '✨ 추천(메모리)' 탭의 사진별 검토 기록이다.
+        // 타임라인 스와이프(origin=TIMELINE)의 '정리'는 timelineSelectedIds 에만 넣어야 하는데,
+        // 예전에는 여기서 explicitDropIds 에도 더해져 메모리 탭의 추천 컷 보호(keptAfterRegroupV2)가 풀리고
+        // '이 세션은 사진 N장이 모두 정리 대상' 경고가 엉뚱하게 떴다(사용자가 메모리 탭에서 보지도 않은 세션 포함).
+        val memoryReview = SwipeUndoRules.touchesMemoryReview(origin)
         _state.update { cur ->
             cur.copy(
                 keptIds = next.keptIds,
                 timelineSelectedIds = next.timelineSelectedIds,
                 favoriteIds = next.favoriteIds,
-                reviewedKeepIds = ReviewHistoryRules.withManualKeep(cur.reviewedKeepIds, listOf(photoId), keepNow),
-                explicitDropIds = if (keepNow) cur.explicitDropIds - photoId else cur.explicitDropIds + photoId,
+                reviewedKeepIds = if (memoryReview) ReviewHistoryRules.withManualKeep(cur.reviewedKeepIds, listOf(photoId), keepNow) else cur.reviewedKeepIds,
+                explicitDropIds = SwipeUndoRules.dropsAfter(cur.explicitDropIds, origin, photoId, keepNow),
                 swipeUndo = (cur.swipeUndo + entry).takeLast(SWIPE_UNDO_LIMIT)
             )
         }
@@ -1523,13 +1528,15 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val entry = st.swipeUndo.lastOrNull() ?: return null
         val snap = SwipeUndoRules.Snapshot(st.keptIds, st.timelineSelectedIds, st.favoriteIds)
         val restored = SwipeUndoRules.undo(snap, entry)
+        // 🛡 v1.8.8 — 스와이프 기록에도 메모리 탭 검토 상태(reviewedKeepIds·explicitDropIds)는 MEMORY 출신일 때만 되돌린다
+        val memoryReview = SwipeUndoRules.touchesMemoryReview(entry.origin)
         _state.update { cur ->
             cur.copy(
                 keptIds = restored.keptIds,
                 timelineSelectedIds = restored.timelineSelectedIds,
                 favoriteIds = restored.favoriteIds,
-                reviewedKeepIds = ReviewHistoryRules.withManualKeep(cur.reviewedKeepIds, listOf(entry.photoId), entry.prevKept),
-                explicitDropIds = if (entry.prevKept) cur.explicitDropIds - entry.photoId else cur.explicitDropIds + entry.photoId,
+                reviewedKeepIds = if (memoryReview) ReviewHistoryRules.withManualKeep(cur.reviewedKeepIds, listOf(entry.photoId), entry.prevKept) else cur.reviewedKeepIds,
+                explicitDropIds = SwipeUndoRules.dropsAfterUndo(cur.explicitDropIds, entry.origin, entry.photoId, entry.prevKept),
                 swipeUndo = cur.swipeUndo.dropLast(1)
             )
         }
@@ -2484,7 +2491,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 reviewedKeepIds = st.reviewedKeepIds,
                 deletedIds = idSet,
                 groupPhotoIds = st.groups.map { it.photoIds },
-                remainingIds = remainingIds
+                remainingIds = remainingIds,
+                // 🛡 v1.8.8 — 유저가 명시적으로 '정리 대상'으로 둔 사진은 생존 형제 자동 보호에서 제외(모순 상태 방지)
+                explicitDropIds = st.explicitDropIds
             )
             st.copy(
                 allPhotos = remaining,

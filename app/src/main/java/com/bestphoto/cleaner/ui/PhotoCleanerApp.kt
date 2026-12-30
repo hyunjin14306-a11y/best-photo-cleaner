@@ -75,8 +75,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.bestphoto.cleaner.BuildConfig
 import com.bestphoto.cleaner.analysis.MemoryRecommendation
 import com.bestphoto.cleaner.analysis.MissingDirectRules
+import com.bestphoto.cleaner.data.AppVersion
 import com.bestphoto.cleaner.data.GalleryPhoto
 import com.bestphoto.cleaner.data.GalleryVideo
 import com.bestphoto.cleaner.data.MissingGridRules
@@ -592,8 +594,8 @@ private fun HomeScreen(
                             )
                         }
                     } else if (state.phase == Phase.RESULT && deletePhotos.isNotEmpty()) {
-                        // 🩹 v1.8.7 — '10.36\nGB'처럼 숫자와 단위가 갈라지지 않게 용량 안의 공백을 줄바꿈 없는 공백(NBSP)으로
-                        DeleteBottomBar("🧐 정리할 ${deletePhotos.size}장 최종 검토 · ${formatBytes(deleteBytes).replace(' ', '\u00A0')}") {
+                        // 🩹 v1.8.8 — formatBytes 자체가 숫자·단위 사이를 NBSP로 묶으므로 여기서 따로 바꾸지 않는다
+                        DeleteBottomBar("🧐 정리할 ${deletePhotos.size}장 최종 검토 · ${formatBytes(deleteBytes)}") {
                             openReview(PhotoCleanerViewModel.DeleteOrigin.MEMORY, deletePhotos)
                         }
                     }
@@ -1027,7 +1029,7 @@ private fun CompactTopBar(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TopBarTitle(Modifier.weight(1f))
+                    TopBarTitle(Modifier.weight(1f), besideBadge = true)
                     TopBarTrashPill(trashCount, onOpenTrash)
                 }
                 Row(
@@ -1049,7 +1051,7 @@ private fun CompactTopBar(
                     .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TopBarTitle(Modifier.weight(1f))
+                TopBarTitle(Modifier.weight(1f), besideBadge = false)
                 TopBarTrashPill(trashCount, onOpenTrash)
                 TopBarSelfCheckButton(onSelfCheck)
                 TopBarRefreshButton(onRefresh)
@@ -1060,16 +1062,58 @@ private fun CompactTopBar(
 }
 
 @Composable
-private fun TopBarTitle(modifier: Modifier = Modifier) {
-    Text(
-        "베스트 사진 정리기",
-        fontWeight = FontWeight.ExtraBold,
-        fontSize = 18.sp,
-        lineHeight = 22.sp,
-        maxLines = 2,
-        overflow = TextOverflow.Ellipsis,
-        modifier = modifier
-    )
+private fun TopBarTitle(modifier: Modifier = Modifier, besideBadge: Boolean = true) {
+    // 🏷 v1.8.8 — 설치 직후 새 버전인지 바로 보이도록 제목 옆(두 줄 배치) 또는 아래(한 줄 배치)에 작은 회색 캡슐 배지를 붙인다.
+    // 버전 값은 빌드 설정의 BuildConfig.VERSION_NAME(AppVersion.badge로 'v1.8.8' 형태) — 하드코딩하지 않는다.
+    val badge = remember { AppVersion.badge(BuildConfig.VERSION_NAME) }
+    if (besideBadge) {
+        Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "베스트 사진 정리기",
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 18.sp,
+                lineHeight = 22.sp,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            Spacer(Modifier.width(6.dp))
+            VersionBadge(badge)
+        }
+    } else {
+        Column(modifier = modifier, verticalArrangement = Arrangement.Center) {
+            Text(
+                "베스트 사진 정리기",
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 18.sp,
+                lineHeight = 22.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            VersionBadge(badge)
+        }
+    }
+}
+
+/** 🏷 v1.8.8 버전 배지 — 10sp 회색 캡슐(예: v1.8.8). 큰 글꼴에서도 한 줄로만 표시한다 */
+@Composable
+private fun VersionBadge(text: String) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant
+    ) {
+        Text(
+            text,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+        )
+    }
 }
 
 /** ♻️ v1.5.0 휴지통 복원 버튼 — OS 30일 휴지통에 있는 사진이 있으면 장수를 함께 보여 준다 */

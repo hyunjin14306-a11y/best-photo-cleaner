@@ -7,7 +7,34 @@
 - Google ML Kit Face Detection (번들 모델 · 오프라인)
 - 100% 온디바이스 · **네트워크 권한 없음**
 
-> **현재 버전: v1.8.7 (versionCode 19)** — 🩹 문구 버그 핫픽스: 나들이 세션 '모두 정리 대상' 안내의 `$picks.size → ${picks.size}` 수정(내부 객체 덤프 노출 제거) · 하단 CTA 용량(`10.36 GB`)이 숫자/단위로 갈라지지 않게 NBSP 적용 · 자가 점검 72항목 PASS · 서명·권한·R8 설정 동일
+> **현재 버전: v1.8.8 (versionCode 20)** — 🛡 전수 재점검·교차 탭 누수 수정: ① 상단 제목 옆 **`v1.8.8` 버전 배지**(`BuildConfig.VERSION_NAME`, 하드코딩 없음) ② 타임라인 스와이프 '정리'가 메모리 탭 `explicitDropIds`에 새어 들어가 추천 컷 보호를 풀던 누수 수정 ③ 삭제 후 생존 형제 보호가 명시적 정리 대상(`explicitDropIds`)과 겹치던 모순 수정 ④ `formatBytes`·`formatSaved` 전부 숫자·단위 사이 NBSP 원천 적용 ⑤ 고유 파일명 `best-photo-cleaner-v1.8.8.apk` 병행 배포(다운로드 캐시 방지) · 자가 점검 75항목 PASS · 서명·권한·R8 설정 동일
+
+---
+
+## 🛡 v1.8.8 — 스킬 전수 검증·교차 탭 누수 수정·버전 배지
+
+### 1. 🏷 상단 제목 옆 `v1.8.8` 버전 배지 (`PhotoCleanerApp.kt` `TopBarTitle`·`VersionBadge`, `data/AppVersion.kt`)
+- 제목 바로 옆(큰 글꼴 두 줄 배치) 또는 제목 아래(한 줄 배치)에 10sp 회색 캡슐 `v1.8.8`을 표시한다. 설치 직후 새 버전인지 0.5초 만에 구분할 수 있다.
+- 버전 값은 `app/build.gradle.kts`의 `versionName` → `BuildConfig.VERSION_NAME`(`buildFeatures { buildConfig = true }`)을 읽어 `AppVersion.badge()`로 만든다. **소스에 버전 문자열을 하드코딩하지 않는다.**
+- v1.8.7까지 APK `classes.dex`에 `1.8.7` 문자열이 없던 이유: `BuildConfig` 미생성 + 버전을 참조하는 코드가 없어 R8이 제거했기 때문. 이제 배지가 실제로 참조한다.
+
+### 2. 🛡 교차 탭 누수 — 타임라인 스와이프 '정리'가 메모리 탭 추천 컷 보호를 풀던 버그 (`PhotoCleanerViewModel.applySwipe/undoSwipe`, `SafeDelete.kt` `SwipeUndoRules.touchesMemoryReview/dropsAfter/dropsAfterUndo`)
+- `applySwipe`가 `origin`과 상관없이 `explicitDropIds`·`reviewedKeepIds`를 바꿨다. 타임라인 스와이프(`SwipeOrigin.TIMELINE`)에서 왼쪽으로 넘긴 '정리'는 `timelineSelectedIds`에만 넣어야 하는데 `explicitDropIds`에도 들어가, 그 사진이 메모리 탭의 추천 컷이면 `keptAfterRegroupV2`의 추천 보호가 해제돼 '모두 정리 대상' 세션이 생길 수 있었다. `undo`도 같은 누수를 되돌리지 못했다.
+- 이제 `reviewedKeepIds`·`explicitDropIds`는 `SwipeOrigin.MEMORY`일 때만 바뀐다.
+
+### 3. 🛡 삭제 후 생존 형제 보호와 `explicitDropIds`의 모순 제거 (`ReviewHistoryRules.afterFinishDelete`)
+- 삭제 완료 뒤 살아남은 형제를 `keptIds`·`reviewedKeepIds`에 넣으면서 `explicitDropIds`에서는 빼지 않아, 같은 사진이 '보호(reviewedKeepIds)'와 '정리 대상(explicitDropIds)'에 동시에 들어갔다. 다음 `regroup`에서 `keptAfterRegroupV2`의 '명시적 해제 우선' 규칙이 이겨 보호가 곧바로 취소됐다.
+- 이제 `afterFinishDelete`도 `keptAfterRegroupV2`와 같은 규칙을 따른다: 유저가 명시적으로 '정리 대상'으로 둔 사진은 생존 형제 자동 보호에서 제외한다(명시적 해제 의도 존중, 모순 상태 제거).
+
+### 4. 🩹 용량 표시 줄바꿈 원천 수정 (`ui/CommonUi.kt` `formatBytes`, `analysis/JpgOptimizeRules.kt` `formatSaved`)
+- v1.8.7은 하단 CTA 한 곳만 NBSP로 바꿨다. 이제 `formatBytes`·`formatSaved`가 만드는 모든 용량 문자열(카드·시트·다이얼로그·요약·진행률 전부)이 숫자와 단위 사이에 줄바꿈 없는 공백(NBSP)을 쓴다. `10.37\nGB`처럼 갈라지지 않는다.
+
+### 5. 📦 고유 파일명 배포
+- 릴리스 `apk-latest`에 **`best-photo-cleaner-v1.8.8.apk`** 를 새 이름으로 올리고 `app-debug.apk`도 v1.8.8 동일 파일로 교체한다(같은 파일명 덮어쓰기 시 Chrome/Android 다운로드 캐시로 구버전이 받아지는 일 방지).
+- `dopamine-detox-*.apk` 5개 자산은 그대로 유지(총 7개).
+
+### 6. 🧪 자가 점검 75항목 PASS
+- 추가: 73) 타임라인 스와이프 cross-tab 누수 74) afterFinishDelete × explicitDropIds 모순 75) 버전 배지 문구. 56)의 용량 문구 기대값은 NBSP 기준으로 갱신.
 
 ---
 

@@ -420,11 +420,11 @@ object JpgOptimizeRules {
         )
     }
 
-    /** 표시용 용량 문자열 (GB는 소수 2자리, 그 아래는 MB 소수 1자리) */
+    /** 표시용 용량 문자열 (GB는 소수 2자리, 그 아래는 MB 소수 1자리) — 🩹 v1.8.8 숫자·단위 사이는 줄바꿈 없는 공백(NBSP) */
     fun formatSaved(bytes: Long): String = when {
-        bytes <= 0L -> "0 MB"
-        bytes >= GB -> String.format(Locale.US, "%.2f GB", bytes / GB.toDouble())
-        else -> String.format(Locale.US, "%.1f MB", bytes / MB.toDouble())
+        bytes <= 0L -> "0\u00A0MB"
+        bytes >= GB -> String.format(Locale.US, "%.2f\u00A0GB", bytes / GB.toDouble())
+        else -> String.format(Locale.US, "%.1f\u00A0MB", bytes / MB.toDouble())
     }
 
     /** 완료 요약: 변환 완료 N장 · 건너뜀 M장 · 실패 K장 · 총 절감 X.XX GB (YY%) */
