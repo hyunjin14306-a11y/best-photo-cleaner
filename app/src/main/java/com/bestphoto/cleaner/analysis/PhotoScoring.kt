@@ -58,7 +58,8 @@ object PhotoScoring {
             mode.wMood * mood(f, mode) +
             mode.wColor * f.colorfulness +
             mode.wThirds * f.thirds
-        return 100f * total.coerceIn(0f, 1f)
+        // 🛡 v1.8.5 — 특징값에 NaN 이 섞여도 정렬이 무너지지 않게 clamp01(NaN→0)
+        return 100f * clamp01(total)
     }
 
     fun metrics(f: PhotoFeatures, mode: ShootMode): List<Metric> = when (mode) {

@@ -132,6 +132,7 @@ import coil.compose.AsyncImage
 import com.bestphoto.cleaner.analysis.MemoryRecommendation
 import com.bestphoto.cleaner.analysis.MissingDirectRules
 import com.bestphoto.cleaner.analysis.PhotoScoring
+import com.bestphoto.cleaner.analysis.ReviewHistoryRules
 import com.bestphoto.cleaner.analysis.StorageCleanup
 import com.bestphoto.cleaner.analysis.TasteLearner
 import com.bestphoto.cleaner.analysis.TasteProfile
@@ -1930,13 +1931,18 @@ private fun DeleteBottomBar(text: String, onClick: () -> Unit) {
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.error,
                     contentColor = MaterialTheme.colorScheme.onError
-                )
+                ),
+                // 🛡 v1.8.5 — 큰 글꼴에서 2줄이 돼도 위아래 여백 유지
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 8.dp)
             ) {
                 Text(
                     text,
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp,
-                    maxLines = 1,
+                    // 🛡 v1.8.5 — 큰 글꼴(1.3x) 360dp 에서 '정리할 3723장 최종 검토 · 1.2 GB' 끝이 잘리지 않게 2줄 허용
+                    maxLines = 2,
+                    lineHeight = 19.sp,
+                    textAlign = TextAlign.Center,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -4050,8 +4056,12 @@ private fun OutingSessionHeaderCard(
     val keptInGroup = group.photos.count { it.photo.id in state.keptIds || it.photo.id in state.favoriteIds }
     val delInGroup = group.photos.size - keptInGroup
     val allKept = delInGroup == 0
+    // 🛡 v1.8.5 — 추천 컷 전부가 실제로 남김일 때만 '추천만 남김'이다.
+    // v1.8.4는 '추천이 아닌 사진 중 남김이 없다'만 봐서, 추천 컷이 통째로 정리 대상에서 빠져 있어도
+    // '추천 컷 N장만 남기고…' 모순 문구가 떴다.
     val picksOnly = candidates.isNotEmpty() &&
-        candidates.none { it.photo.id in state.keptIds || it.photo.id in state.favoriteIds }
+        MemoryRecommendation.isRecommendedOnly(ids, pickIds, state.keptIds, state.favoriteIds)
+    val allDropped = !allKept && ReviewHistoryRules.isGroupAllDropped(ids, state.keptIds, state.favoriteIds)
 
     Card(
         shape = RoundedCornerShape(22.dp),
@@ -4062,17 +4072,26 @@ private fun OutingSessionHeaderCard(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            // 🛡 v1.8.5 — 제목과 배지를 세로로 분리해 큰 글꼴에서도 제목이 3줄로 꺾이지 않게 한다
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     "🎈 나들이 세션 · 사진 ${group.photos.size}장",
                     fontWeight = FontWeight.ExtraBold,
                     fontSize = 16.sp,
                     color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
+                    maxLines = 2,
+                    lineHeight = 21.sp
                 )
-                Spacer(Modifier.width(6.dp))
-                val pillBg = if (!allKept) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.tertiaryContainer
-                val pillFg = if (!allKept) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onTertiaryContainer
+                val pillBg = when {
+                    allDropped -> MaterialTheme.colorScheme.errorContainer
+                    !allKept -> MaterialTheme.colorScheme.primaryContainer
+                    else -> MaterialTheme.colorScheme.tertiaryContainer
+                }
+                val pillFg = when {
+                    allDropped -> MaterialTheme.colorScheme.onErrorContainer
+                    !allKept -> MaterialTheme.colorScheme.onPrimaryContainer
+                    else -> MaterialTheme.colorScheme.onTertiaryContainer
+                }
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
@@ -4080,11 +4099,16 @@ private fun OutingSessionHeaderCard(
                         .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
                     Text(
-                        if (allKept) "🙆 모두 남김" else "💛 추천 ${keptInGroup}장 · 정리 후보 ${delInGroup}장",
+                        when {
+                            allKept -> "🙆 모두 남김"
+                            allDropped -> "⚠ 모두 정리 대상 · 남긴 사진 0장"
+                            else -> "💛 추천 ${keptInGroup}장 · 정리 후보 ${delInGroup}장"
+                        },
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = pillFg,
-                        maxLines = 1
+                        maxLines = 2,
+                        lineHeight = 16.sp
                     )
                 }
             }
@@ -4110,10 +4134,12 @@ private fun OutingSessionHeaderCard(
                 when {
                     allKept -> "이 세션은 모두 남겨요. 정리하는 사진이 없어요."
                     picksOnly -> "💛 추천 컷 ${picks.size}장만 남기고 나머지 ${candidates.size}장을 정리 후보로 골랐어요."
+                    allDropped -> "⚠ 이 세션은 사진 ${group.photos.size}장이 모두 정리 대상이에요. 추천 컷 $picks.size장이 정리 대상에 들어가 있어요 — 남길 사진은 '✓ 남길 사진'으로 바꾸거나 '💛 추천만 남김'을 눌러 주세요."
                     else -> "직접 고르는 중 — 사진의 '✓ 남김 / 정리' 배지를 눌러 바꿀 수 있어요."
                 },
                 fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (allDropped) FontWeight.Bold else FontWeight.Normal,
+                color = if (allDropped) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 lineHeight = 16.sp
             )
 
@@ -4244,6 +4270,8 @@ private fun GroupCard(
     val choice = MemoryRecommendation.choiceOf(ids, state.keptIds, state.favoriteIds, recId)
     val keptInGroup = group.photos.count { it.photo.id in state.keptIds || it.photo.id in state.favoriteIds }
     val delInGroup = group.photos.size - keptInGroup
+    // 🛡 v1.8.5 — 남긴 사진이 0장(모두 정리 대상)이면 '직접 고르는 중' 대신 솔직하게 경고한다
+    val allDropped = ReviewHistoryRules.isGroupAllDropped(ids, state.keptIds, state.favoriteIds)
 
     Card(
         shape = RoundedCornerShape(22.dp),
@@ -4262,8 +4290,16 @@ private fun GroupCard(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Spacer(Modifier.weight(1f))
-                val pillBg = if (delInGroup > 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.tertiaryContainer
-                val pillFg = if (delInGroup > 0) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onTertiaryContainer
+                val pillBg = when {
+                    allDropped -> MaterialTheme.colorScheme.errorContainer
+                    delInGroup > 0 -> MaterialTheme.colorScheme.primaryContainer
+                    else -> MaterialTheme.colorScheme.tertiaryContainer
+                }
+                val pillFg = when {
+                    allDropped -> MaterialTheme.colorScheme.onErrorContainer
+                    delInGroup > 0 -> MaterialTheme.colorScheme.onPrimaryContainer
+                    else -> MaterialTheme.colorScheme.onTertiaryContainer
+                }
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
@@ -4271,7 +4307,11 @@ private fun GroupCard(
                         .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
                     Text(
-                        if (delInGroup > 0) "${keptInGroup}장 남김 · ${delInGroup}장 정리" else "모두 남김",
+                        when {
+                            delInGroup == 0 -> "모두 남김"
+                            allDropped -> "⚠ 0장 남김 · ${delInGroup}장 정리"
+                            else -> "${keptInGroup}장 남김 · ${delInGroup}장 정리"
+                        },
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = pillFg,
@@ -4305,13 +4345,15 @@ private fun GroupCard(
                 )
             }
             Text(
-                when (choice) {
-                    MemoryRecommendation.GroupChoice.RECOMMENDED_ONLY -> "💛 추억 추천 컷 1장만 남기고 나머지 ${(group.photos.size - 1).coerceAtLeast(0)}장을 정리 대상으로 골랐어요."
-                    MemoryRecommendation.GroupChoice.KEEP_ALL -> "이 그룹은 모두 남겨요. 정리하는 사진이 없어요."
-                    MemoryRecommendation.GroupChoice.MANUAL -> "직접 고르는 중 — 사진의 '✓ 남김 / 정리' 배지를 눌러 바꿀 수 있어요."
+                when {
+                    allDropped -> "⚠ 이 그룹은 사진 ${group.photos.size}장이 모두 정리 대상이에요. 추천 컷을 남기려면 '💛 추천만'을, 모두 남기려면 '🙆 모두 남김'을 누르세요."
+                    choice == MemoryRecommendation.GroupChoice.RECOMMENDED_ONLY -> "💛 추억 추천 컷 1장만 남기고 나머지 ${(group.photos.size - 1).coerceAtLeast(0)}장을 정리 대상으로 골랐어요."
+                    choice == MemoryRecommendation.GroupChoice.KEEP_ALL -> "이 그룹은 모두 남겨요. 정리하는 사진이 없어요."
+                    else -> "직접 고르는 중 — 사진의 '✓ 남김 / 정리' 배지를 눌러 바꿀 수 있어요."
                 },
                 fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (allDropped) FontWeight.Bold else FontWeight.Normal,
+                color = if (allDropped) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 lineHeight = 16.sp
             )
 
@@ -4499,13 +4541,18 @@ private fun RecommendedPhotoCard(
                     compact = false,
                     onClick = onToggleKeep
                 )
-                Spacer(Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
+                // 🛡 v1.8.5 — 큰 글꼴에서 배지와 안내 문구가 겹치지 않게 남는 폭 안에서 줄바꿈한다
                 Text(
                     "사진을 누르면 크게 비교",
                     color = Color.White.copy(alpha = 0.85f),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
-                    maxLines = 1
+                    maxLines = 2,
+                    lineHeight = 14.sp,
+                    textAlign = TextAlign.End,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
             }
         }
@@ -6738,6 +6785,16 @@ private fun SummaryCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 lineHeight = 18.sp
             )
+            // 🛡 v1.8.5 — 캐시 재확인·업데이트 직후 추천 컷이 정리 대상에서 자동으로 돌아온 장수를 알려 준다
+            if (state.recoveredPickCount > 0) {
+                Text(
+                    "🛡 추천 사진 ${state.recoveredPickCount}장 자동 보호 복구 — 추천 컷이 정리 대상에서 빠졌어요.",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    lineHeight = 18.sp
+                )
+            }
             // 🛡 v1.8.4 — 이미 정리·남김을 마친 과거 사진은 캐시 재확인 때 다시 정리 대상으로 잡히지 않는다
             if (state.reviewedKeepIds.isNotEmpty()) {
                 val reviewedCount = state.reviewedKeepIds.count { it in state.keptIds || it in state.favoriteIds }

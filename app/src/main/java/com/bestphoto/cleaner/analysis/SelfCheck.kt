@@ -2097,6 +2097,318 @@ object SelfCheck {
             )
         }
 
+        // 64) 🛡 v1.8.5 v1.8.4 오염 세션 자동 복구 — keptIds에서 빠진 추천 컷을 자동 보호·남김 재계산
+        run {
+            val g1 = ReviewHistoryRules.GroupPicks(photoIds = (1L..8L).toSet(), pickIds = setOf(1L, 2L, 3L))
+            val g2 = ReviewHistoryRules.GroupPicks(photoIds = (11L..16L).toSet(), pickIds = setOf(11L))
+            val existing = (1L..8L).toSet() + (11L..16L).toSet()
+            // v1.8.4에서 추천 컷이 keptIds에서 빠진 채 저장된 상태 → explicitDropIds 비어 있음
+            val plan = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = setOf(14L),
+                favoriteIds = setOf(16L),
+                existingIds = existing,
+                groups = listOf(g1, g2),
+                explicitDropIds = emptySet()
+            )
+            val keptOk = plan.keptIds == setOf(1L, 2L, 3L, 11L, 14L, 16L)
+            val picksOk = plan.protectedPickIds == setOf(1L, 2L, 3L, 11L)
+            val cand1 = ReviewHistoryRules.cleanupCandidateIds(g1.photoIds, plan.keptIds, emptySet())
+            val cand2 = ReviewHistoryRules.cleanupCandidateIds(g2.photoIds, plan.keptIds, emptySet())
+            val candOk = cand1.size == 5 && cand2 == listOf(12L, 13L, 15L) && 1L !in cand1 && 2L !in cand1 && 3L !in cand1
+            // v1.8.4 저장본(오염)에 1~3만 남아 있었다면 복구된 추천 컷은 11 (1장)
+            val savedV184Kept = setOf(1L, 2L, 3L)
+            val recovered = (plan.protectedPickIds - savedV184Kept).size
+            val recoverOk = recovered == 1
+            // 그룹 밖·삭제된 사진은 kept에서 빠진다 · 즐겨찾기는 해제 기록이 있어도 보호
+            val gone = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = setOf(99L), favoriteIds = setOf(2L), existingIds = existing,
+                groups = listOf(g1), explicitDropIds = setOf(2L)
+            )
+            val goneOk = 99L !in gone.keptIds && gone.keptIds == setOf(1L, 2L, 3L) && 2L !in gone.droppedPickIds
+            val ok = keptOk && picksOk && candOk && recoverOk && goneOk
+            results.add(
+                Result(
+                    "🛡 v1.8.4 오염 세션 자동 복구 — keptIds에서 빠진 추천 컷 전부 자동 보호·정리 후보 재계산(v1.8.5)",
+                    ok,
+                    "복구 kept=${plan.keptIds.sorted()} (추천1~3·11 + 검토14 + 즐겨찾기16) · 정리 후보 8장 세션→${cand1.size}장·6장 세션→${cand2.size}장 · " +
+                        "v1.8.4 오염 저장본(1~3)→복구 추천 ${recovered}장 · 없는 99 제외=$goneOk"
+                )
+            )
+        }
+
+        // 65) 🛡 v1.8.5 새 그룹·추천 변경 후 regroup — 캐시 재확인(analysisDoneBefore)에서 새 추천 컷 자동 보호
+        run {
+            val existing = (1L..8L).toSet() + (21L..25L).toSet()
+            val newGroups = listOf(
+                ReviewHistoryRules.GroupPicks((1L..8L).toSet(), setOf(2L, 3L, 4L)),      // 추천이 1→4로 바뀜
+                ReviewHistoryRules.GroupPicks((21L..25L).toSet(), setOf(21L, 22L))      // 새로 합쳐진 그룹
+            )
+            // v1.8.4는 이전 keptIds({1,2,3})만 남겨 새 그룹 21·22와 바뀐 추천 4가 모두 정리 대상으로 빠졌다
+            val oldV184 = ReviewHistoryRules.keptAfterRegroup(
+                currentKeptIds = setOf(1L, 2L, 3L), reviewedKeepIds = emptySet(), favoriteIds = emptySet(),
+                existingIds = existing, defaultKeptIds = setOf(2L, 3L, 4L, 21L, 22L), pendingRestoreKept = null,
+                keptCustomized = false, analysisDoneBefore = true
+            )
+            val oldLost = existing.count { it !in oldV184.keptIds && it in setOf(4L, 21L, 22L) }
+            val plan = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = emptySet(), favoriteIds = emptySet(), existingIds = existing,
+                groups = newGroups, explicitDropIds = emptySet()
+            )
+            val keptOk = plan.keptIds == setOf(2L, 3L, 4L, 21L, 22L)
+            // 새 그룹은 남길 사진 2장·정리 후보 3장, 머문 추천 2·3·4는 모두 남김
+            val candNew = ReviewHistoryRules.cleanupCandidateIds((21L..25L).toSet(), plan.keptIds, emptySet())
+            val candOk = candNew == listOf(23L, 24L, 25L)
+            val oldLostOk = oldLost == 3
+            val ok = keptOk && candOk && oldLostOk
+            results.add(
+                Result(
+                    "🛡 새 그룹·추천 변경 regroup — 새 추천 컷(21·22·4) 자동 보호·v1.8.4 누락 재현(v1.8.5)",
+                    ok,
+                    "v1.8.5 kept=${plan.keptIds.sorted()} · 새 그룹 정리 후보=${candNew.sorted()} · " +
+                        "v1.8.4(같은 상황) 남김=${oldV184.keptIds.sorted()} → 새 추천 컷 ${oldLost}장 누락=$oldLostOk"
+                )
+            )
+        }
+
+        // 66) 🛡 v1.8.5 '💛 추천만 남김' 모순 문구 차단 + 모두 정리 상태 판정
+        run {
+            val ids = (1L..8L).toSet()
+            val picks = setOf(1L, 2L, 3L)
+            // 제보 화면 그대로: 추천 3장이 keptIds에 하나도 없다 → 예전에는 '추천만 남김'으로 잘못 판정
+            val broken = MemoryRecommendation.isRecommendedOnly(ids, picks, emptySet(), emptySet())
+            val fixed = MemoryRecommendation.isRecommendedOnly(ids, picks, setOf(1L, 2L, 3L), emptySet())
+            val withFav = MemoryRecommendation.isRecommendedOnly(ids, picks, setOf(1L, 2L, 3L), setOf(5L))
+            val extraKept = MemoryRecommendation.isRecommendedOnly(ids, picks, setOf(1L, 2L, 3L, 4L), emptySet())
+            val partial = MemoryRecommendation.isRecommendedOnly(ids, picks, setOf(1L, 2L), emptySet())
+            val allDel = ReviewHistoryRules.isGroupAllDropped(ids, emptySet(), emptySet())
+            val memAllDel = MemoryRecommendation.isAllDelete(ids, emptySet(), emptySet())
+            val notAll = ReviewHistoryRules.isGroupAllDropped(ids, setOf(1L), emptySet())
+            val favProtect = ReviewHistoryRules.isGroupAllDropped(ids, emptySet(), setOf(8L))
+            // 모두 정리 상태에서는 '추천만 남김'이 선택되면 안 된다
+            val allDelNotPicksOnly = !MemoryRecommendation.isRecommendedOnly(ids, picks, emptySet(), emptySet())
+            val ok = !broken && fixed && withFav && !extraKept && !partial && allDel && memAllDel && !notAll &&
+                !favProtect && allDelNotPicksOnly
+            results.add(
+                Result(
+                    "🛡 '추천만 남김' 모순 문구 차단 — 추천 컷이 실제 남김일 때만 true·모두 정리 상태 경고(v1.8.5)",
+                    ok,
+                    "제보 상태(추천 0 유지)=${broken}(차단) · 추천 3장 남김=${fixed} · 즐겨찾기 섞임=${withFav} · " +
+                        "다른 사진도 남김=${extraKept} · 추천 일부만 남김=${partial} · 모두 정리=${allDel}/${memAllDel} · " +
+                        "1장 남음=${notAll} · 즐겨찾기 보호=${favProtect}"
+                )
+            )
+        }
+
+        // 67) 🛡 v1.8.5 유저의 명시적 해제/그룹 선택 의도 보존
+        run {
+            val g1 = ReviewHistoryRules.GroupPicks((1L..8L).toSet(), setOf(1L, 2L, 3L))
+            val g2 = ReviewHistoryRules.GroupPicks((11L..14L).toSet(), setOf(11L))
+            val existing = (1L..8L).toSet() + (11L..14L).toSet()
+            // ① 추천 컷 1장을 직접 '정리 대상'으로 해제 → 그 컷만 빠지고 나머지 추천은 남김
+            val planDrop1 = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = emptySet(), favoriteIds = emptySet(), existingIds = existing,
+                groups = listOf(g1, g2), explicitDropIds = setOf(1L)
+            )
+            val drop1Ok = planDrop1.keptIds == setOf(2L, 3L, 11L) && planDrop1.droppedPickIds == setOf(1L) &&
+                ReviewHistoryRules.cleanupCandidateIds(g1.photoIds, planDrop1.keptIds, emptySet()).contains(1L)
+            // ② 추천이 1장뿐인 그룹의 추천을 해제 → 모두 정리 대상 (문구는 경고·'추천만 남김' 아님)
+            val planDropAll = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = emptySet(), favoriteIds = emptySet(), existingIds = existing,
+                groups = listOf(g2), explicitDropIds = setOf(11L)
+            )
+            val dropAllOk = planDropAll.keptIds.isEmpty() &&
+                ReviewHistoryRules.isGroupAllDropped(g2.photoIds, planDropAll.keptIds, emptySet()) &&
+                !MemoryRecommendation.isRecommendedOnly(g2.photoIds, g2.pickIds, planDropAll.keptIds, emptySet())
+            // ③ '이 사진만 남기기'(추천 아닌 4) → 4만 남고 추천 1·2·3은 정리 대상
+            val keepOnlyReviewed = ReviewHistoryRules.withGroupKeep(emptySet(), g1.photoIds, setOf(4L))
+            val keepOnlyDrop = (emptySet<Long>() + g1.photoIds) - setOf(4L)
+            val planOnly = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = keepOnlyReviewed, favoriteIds = emptySet(), existingIds = existing,
+                groups = listOf(g1), explicitDropIds = keepOnlyDrop
+            )
+            val onlyOk = planOnly.keptIds == setOf(4L) && planOnly.protectedPickIds.isEmpty() &&
+                planOnly.droppedPickIds == setOf(1L, 2L, 3L)
+            // ④ '💛 추천만 남김' → 추천 3장만 남고 나머지 5장 정리 후보
+            val picksReviewed = ReviewHistoryRules.withGroupKeep(emptySet(), g1.photoIds, g1.pickIds)
+            val picksDrop = (emptySet<Long>() + g1.photoIds) - g1.pickIds
+            val planPicks = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = picksReviewed, favoriteIds = emptySet(), existingIds = existing,
+                groups = listOf(g1), explicitDropIds = picksDrop
+            )
+            val picksOk = planPicks.keptIds == setOf(1L, 2L, 3L) &&
+                MemoryRecommendation.isRecommendedOnly(g1.photoIds, g1.pickIds, planPicks.keptIds, emptySet()) &&
+                ReviewHistoryRules.cleanupCandidateIds(g1.photoIds, planPicks.keptIds, emptySet()).size == 5
+            // ⑤ '🙆 모두 남김' → 전원 남김
+            val allReviewed = ReviewHistoryRules.withGroupKeep(emptySet(), g1.photoIds, g1.photoIds)
+            val allDropCleared = (emptySet<Long>() + g1.photoIds) - g1.photoIds
+            val planAll = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = allReviewed, favoriteIds = emptySet(), existingIds = existing,
+                groups = listOf(g1), explicitDropIds = allDropCleared
+            )
+            val allOk = planAll.keptIds == g1.photoIds &&
+                ReviewHistoryRules.cleanupCandidateIds(g1.photoIds, planAll.keptIds, emptySet()).isEmpty()
+            val ok = drop1Ok && dropAllOk && onlyOk && picksOk && allOk
+            results.add(
+                Result(
+                    "🛡 유저의 명시적 해제·그룹 선택 의도 보존 — 해제 1장/모두·이 사진만·추천만·모두 남김(v1.8.5)",
+                    ok,
+                    "해제 1장→kept=${planDrop1.keptIds.sorted()}/해제=${planDrop1.droppedPickIds.sorted()} · " +
+                        "추천 1장 그룹 해제→kept=${planDropAll.keptIds.sorted()}/모두정리=${ReviewHistoryRules.isGroupAllDropped(g2.photoIds, planDropAll.keptIds, emptySet())} · " +
+                        "이 사진만(4)→kept=${planOnly.keptIds.sorted()}/해제 추천=${planOnly.droppedPickIds.sorted()} · " +
+                        "추천만→kept=${planPicks.keptIds.sorted()}/후보 ${ReviewHistoryRules.cleanupCandidateIds(g1.photoIds, planPicks.keptIds, emptySet()).size}장 · " +
+                        "모두 남김→kept ${planAll.keptIds.size}장/후보 ${ReviewHistoryRules.cleanupCandidateIds(g1.photoIds, planAll.keptIds, emptySet()).size}장"
+                )
+            )
+        }
+
+        // 68) 🛡 v1.8.5 모드·추천 수 변경(재추천) 정합성 — 해제 기록을 비우고 새 추천 컷으로 다시 계산
+        run {
+            val existing = (1L..10L).toSet()
+            val recomputed = ReviewHistoryRules.keptForRecompute(
+                keptIds = setOf(1L, 2L, 3L, 4L, 5L), reviewedKeepIds = setOf(4L), favoriteIds = setOf(5L)
+            )
+            val recomputeOk = recomputed == setOf(4L, 5L)
+            val plan = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = setOf(4L), favoriteIds = setOf(5L), existingIds = existing,
+                groups = listOf(ReviewHistoryRules.GroupPicks((1L..10L).toSet(), setOf(6L, 7L, 8L))),
+                explicitDropIds = emptySet()
+            )
+            val ok = recomputeOk && plan.keptIds == setOf(4L, 5L, 6L, 7L, 8L) &&
+                ReviewHistoryRules.cleanupCandidateIds((1L..10L).toSet(), plan.keptIds, setOf(5L)) == listOf(1L, 2L, 3L, 9L, 10L)
+            results.add(
+                Result(
+                    "🛡 모드·추천 수 변경 재추천 정합성 — 검토·즐겨찾기만 유지하고 새 추천 컷 보호(v1.8.5)",
+                    ok,
+                    "재추천 kept=${recomputed.sorted()} · 새 추천(6·7·8)+보호(4·5)→kept=${plan.keptIds.sorted()} · " +
+                        "정리 후보=${ReviewHistoryRules.cleanupCandidateIds((1L..10L).toSet(), plan.keptIds, setOf(5L))}"
+                )
+            )
+        }
+
+        // 69) 🛡 v1.8.5 최종 검토·정리 후보에 keptIds·favoriteIds·최적화_JPG 0건 누수
+        run {
+            val groupIds = (1L..8L).toSet()
+            val kept = setOf(1L, 2L, 3L)
+            val fav = setOf(6L)
+            val cands = MemoryRecommendation.deleteCandidates(groupIds, kept, fav)
+            val candsOk = cands == listOf(4L, 5L, 7L, 8L)
+            val cands2 = ReviewHistoryRules.cleanupCandidateIds(groupIds, kept, fav)
+            val cands2Ok = cands2 == cands
+            // startDeleteIds(MEMORY) 와 같은 필터를 거쳐도 keptIds·즐겨찾기는 0건
+            val remaining = (cands + kept + fav).filter { it !in fav && it !in kept }
+            val leak0 = remaining.none { it in kept || it in fav } && remaining.toSet() == cands.toSet()
+            // 변환본(최적화_JPG의 *_opt.jpg)은 정리 풀·그룹에서 자동 제외 → 최종 검토에 0건
+            val t = 1_800_000_000_000L
+            fun gp(id: Long, name: String, bucket: String) = GalleryPhoto(
+                id = id, uri = Uri.parse("content://test/x$id"), displayName = name,
+                dateTakenMs = t + id * 1_000L, dateModifiedMs = t + id * 1_000L,
+                bucketId = bucket, bucketName = bucket, width = 4000, height = 3000,
+                sizeBytes = 1_000L, mimeType = "image/jpeg"
+            )
+            val copy = gp(50L, "IMG_0050_opt.jpg", JpgOptimizeRules.OPTIMIZED_FOLDER)
+            val orig = gp(51L, "IMG_0050.jpg", "Camera")
+            val pool = JpgOptimizeRules.cleanupPool(listOf(copy, orig))
+            val copyOk = pool.map { it.id } == listOf(51L) && JpgOptimizeRules.isOptimizedCopy(copy)
+            val ok = candsOk && cands2Ok && leak0 && copyOk
+            results.add(
+                Result(
+                    "🛡 최종 검토·정리 후보 누수 0 — keptIds·즐겨찾기·최적화_JPG 제외 확인(v1.8.5)",
+                    ok,
+                    "정리 후보=${cands}(남김 1~3·즐겨찾기 6 제외) · cleanupCandidateIds 일치=$cands2Ok · " +
+                        "삭제 필터 통과 후 누수 ${remaining.count { it in kept || it in fav }}건 · " +
+                        "최적화 변환본 정리 풀 제외=${pool.map { it.id }}"
+                )
+            )
+        }
+
+        // 70) 🛡 v1.8.5 OutingPicker·PhotoScoring NaN·동점·감점 안전성
+        run {
+            val t0 = 1_800_000_000_000L
+            val hA = 0x0F0F0F0F0F0F0F0FL
+            val hB = 0x5555555555555555L
+            val hC = 0x2AAA55552AAA5555L
+            val hD = 0x3333333333333333L
+            val cands = listOf(
+                OutingPicker.Candidate("nan", t0, Float.NaN, hA, null),
+                OutingPicker.Candidate("a", t0, 80f, hB, null),
+                OutingPicker.Candidate("b", t0 + 10 * 60_000L, 80f, hC, null), // 동점·시간 차이
+                OutingPicker.Candidate("c", t0 + 25 * 60_000L, 70f, hD, null),
+                OutingPicker.Candidate("zero", t0 + 40 * 60_000L, 0f, hA, null)
+            )
+            val picked = OutingPicker.pick(cands, 3)
+            val nanOk = picked.size == 3 && picked.distinct().size == 3 && 0 !in picked && picked.all { it in cands.indices }
+            val tieOk = picked[0] == 1 && picked[1] == 2
+            // 같은 구도·같은 시각의 95점보다 다른 장면 80점이 함께 뽑혀야 한다 (근접 중복 감점)
+            val dup = listOf(
+                OutingPicker.Candidate("d1", t0, 95f, hA, null),
+                OutingPicker.Candidate("d2", t0 + 1_000L, 94f, hA, null),
+                OutingPicker.Candidate("other", t0 + 40 * 60_000L, 80f, hD, null)
+            )
+            val dupPick = OutingPicker.pick(dup, 2)
+            val dupOk = dupPick == listOf(0, 2)
+            val penNan = OutingPicker.penalty(dup[0], dup[1], Float.NaN)
+            val penOk = penNan.isFinite() && penNan in 0f..OutingPicker.MAX_PENALTY
+            val zeroAll = OutingPicker.pick(listOf(
+                OutingPicker.Candidate("z1", t0, 0f, hA, null),
+                OutingPicker.Candidate("z2", t0, 0f, hB, null)
+            ), 2)
+            val zeroOk = zeroAll == listOf(0, 1)
+            // NaN 특징이 섞여도 점수·추천 점수는 유한한 0..100
+            val nanF = baseFeatures().copy(
+                sharpPerson = Float.NaN, sharpTravel = Float.NaN, expo = Float.NaN, warmth = Float.NaN,
+                smileAvg = Float.NaN, eyeOpenAvg = Float.NaN, faceAreaRatio = Float.NaN, faceSharpNorm = Float.NaN
+            )
+            val sScore = PhotoScoring.score(nanF, ShootMode.PERSON)
+            val sPick = PhotoScoring.outingPickScore(nanF)
+            val sMem = PhotoScoring.memorableScore(nanF)
+            val nanScoreOk = sScore.isFinite() && sScore in 0f..100f && sPick.isFinite() && sPick in 0f..100f &&
+                sMem.isFinite() && sMem in 0f..100f
+            val ok = nanOk && tieOk && dupOk && penOk && zeroOk && nanScoreOk
+            results.add(
+                Result(
+                    "🛡 OutingPicker·PhotoScoring NaN·동점·감점 안전성 — NaN 후보 배제·동점은 원래 순서·근접 중복 감점(v1.8.5)",
+                    ok,
+                    "NaN 후보 섞임→${picked.map { cands[it].item }}(NaN 제외=$nanOk) · 동점 ${picked.take(2)}→${tieOk} · " +
+                        "근접 중복 95 vs 80→${dupPick.map { dup[it].item }}(다른 장면 포함=$dupOk) · NaN 배율 penalty=${fmt(penNan)} · " +
+                        "0점 2장→${zeroAll.map { it }} · NaN 특징 점수 ${fmt(sScore)}/${fmt(sPick)}/${fmt(sMem)}"
+                )
+            )
+        }
+
+        // 71) 🛡 v1.8.5 SessionStore — explicitDropIds 왕복 · 구 v6(v1.8.4 파일) 하위 호환
+        run {
+            val s = PersistedSession(
+                keptIds = listOf(1L, 2L), reviewedKeepIds = listOf(2L), explicitDropIds = listOf(1L, 7L),
+                jpgTrashOriginals = true, analysisDone = true
+            )
+            val enc = SessionStore.encode(s)
+            val back = SessionStore.parse(enc)
+            val roundOk = back != null && back.version == 6 && back.explicitDropIds == listOf(1L, 7L) &&
+                back.reviewedKeepIds == listOf(2L) && back.keptIds == listOf(1L, 2L) && back.jpgTrashOriginals == true
+            val oldJson = org.json.JSONObject(enc)
+            oldJson.remove("explicitDropIds")
+            val v6Old = SessionStore.parse(oldJson.toString())
+            val compatOk = v6Old != null && v6Old.version == 6 && v6Old.explicitDropIds.isEmpty() &&
+                v6Old.keptIds == listOf(1L, 2L) && v6Old.reviewedKeepIds == listOf(2L)
+            // v1.8.4 파일(해제 기록 없음) → keptIds에 없는 추천 컷 3이 자동 복구
+            val plan = ReviewHistoryRules.keptAfterRegroupV2(
+                reviewedKeepIds = v6Old!!.reviewedKeepIds.toSet(), favoriteIds = emptySet(),
+                existingIds = setOf(1L, 2L, 3L),
+                groups = listOf(ReviewHistoryRules.GroupPicks(setOf(1L, 2L, 3L), setOf(2L, 3L))),
+                explicitDropIds = v6Old.explicitDropIds.toSet()
+            )
+            val migrateOk = plan.keptIds == setOf(2L, 3L)
+            val ok = roundOk && compatOk && migrateOk
+            results.add(
+                Result(
+                    "🛡 SessionStore explicitDropIds 왕복·v1.8.4(v6 필드 없음) 하위 호환·자동 복구(v1.8.5)",
+                    ok,
+                    "왕복 drop=${back?.explicitDropIds}/reviewed=${back?.reviewedKeepIds} · v6 필드 없음→drop=${v6Old.explicitDropIds} · " +
+                        "구 파일(kept 1·2)→자동 복구 kept=${plan.keptIds.sorted()}"
+                )
+            )
+        }
+
         return results
     }
 

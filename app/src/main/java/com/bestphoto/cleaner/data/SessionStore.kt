@@ -14,7 +14,7 @@ import java.nio.charset.StandardCharsets
  * - 분석 진행/완료 여부 (앱을 나가도 분석을 이어서 재개하기 위함)
  */
 data class PersistedSession(
-    /** 저장 형식 버전 (v1 = v1.4.1 이전, v2 = v1.5.0, v3 = v1.6.0, v4 = v1.7.0 — 장르·취향 학습 추가, v5 = v1.8.0 — 수동 정리 큐·동영상 정렬 추가, v6 = v1.8.4 — 검토 완료 보호·JPG 원본 휴지통 설정 추가) */
+    /** 저장 형식 버전 (v1 = v1.4.1 이전, v2 = v1.5.0, v3 = v1.6.0, v4 = v1.7.0 — 장르·취향 학습 추가, v5 = v1.8.0 — 수동 정리 큐·동영상 정렬 추가, v6 = v1.8.4 — 검토 완료 보호·JPG 원본 휴지통 설정 추가, v1.8.5 — v6 그대로 + explicitDropIds 선택 필드) */
     val version: Int = 6,
     val tab: String = "MEMORY",
     val mode: String = "person",
@@ -58,6 +58,8 @@ data class PersistedSession(
     val videoMinSize: String = "all",
     /** 🛡️ v1.8.4 이미 정리·남김 검토를 마친 사진 id — 캐시 재확인 때 다시 정리 대상으로 잡지 않는다 */
     val reviewedKeepIds: List<Long> = emptyList(),
+    /** 🛡️ v1.8.5 유저가 명시적으로 '정리 대상'으로 둔 사진 id — 추천 컷이어도 자동 보호 복구하지 않는다 (v6 형식에 추가된 선택 필드 · 없으면 빈 목록) */
+    val explicitDropIds: List<Long> = emptyList(),
     /** 🗜 v1.8.4 JPG 최적화 원본을 30일 휴지통으로 보내기 설정 (null = 아직 고른 적 없음 → 기기 API 로 기본값 결정) */
     val jpgTrashOriginals: Boolean? = null
 )
@@ -137,6 +139,7 @@ class SessionStore(context: Context) {
             o.put("videoSort", s.videoSort)
             o.put("videoMinSize", s.videoMinSize)
             o.put("reviewedKeepIds", longArray(s.reviewedKeepIds))
+            o.put("explicitDropIds", longArray(s.explicitDropIds))
             if (s.jpgTrashOriginals != null) o.put("jpgTrashOriginals", s.jpgTrashOriginals) else o.put("jpgTrashOriginals", JSONObject.NULL)
             return o.toString()
         }
@@ -206,6 +209,8 @@ class SessionStore(context: Context) {
                     videoSort = o.optString("videoSort", "size").takeIf { it.isNotEmpty() } ?: "size",
                     videoMinSize = o.optString("videoMinSize", "all").takeIf { it.isNotEmpty() } ?: "all",
                     reviewedKeepIds = parseLongs(o.optJSONArray("reviewedKeepIds")),
+                    // v1.8.5 — v6 이전 파일(v1.8.4 저장본 포함)에는 없으므로 빈 목록 → 오염된 세션의 추천 컷이 자동 복구된다
+                    explicitDropIds = parseLongs(o.optJSONArray("explicitDropIds")),
                     jpgTrashOriginals = if (v >= 6 && o.has("jpgTrashOriginals") && !o.isNull("jpgTrashOriginals")) {
                         o.optBoolean("jpgTrashOriginals", false)
                     } else null

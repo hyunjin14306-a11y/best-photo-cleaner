@@ -62,4 +62,30 @@ object MemoryRecommendation {
     /** '이날 전체' 선택 등에서 즐겨찾기를 빼고 실제로 선택할 수 있는 id만 골라낸다 */
     fun selectableIds(ids: Collection<Long>, favoriteIds: Set<Long>): List<Long> =
         ids.filter { it !in favoriteIds }
+
+    /**
+     * 🛡 v1.8.5 '💛 추천만 남김' 상태 판정(나들이 세션처럼 추천 컷이 여러 장일 때).
+     * **추천 컷 전부가 실제로 남김이고, 추천 컷이 아닌 사진은 하나도 남김이 아닐 때만** true다.
+     * (v1.8.4는 '추천이 아닌 사진 중 남김이 없다'만 보고, 추천 컷이 통째로 정리 대상에서 빠져 있어도
+     *  '💛 추천 컷 N장만 남기고 나머지 …를 정리 후보로 골랐어요'라는 모순 문구를 보여 줬다.)
+     * 즐겨찾기는 choiceOf 와 같은 방식으로 판정에서 뺀다(별도 보호).
+     */
+    fun isRecommendedOnly(
+        groupIds: Collection<Long>,
+        pickIds: Collection<Long>,
+        keptIds: Set<Long>,
+        favoriteIds: Set<Long>
+    ): Boolean {
+        val cands = groupIds.filter { it !in favoriteIds }
+        if (cands.isEmpty() || pickIds.isEmpty()) return false
+        val candSet = cands.toSet()
+        val pickCands = pickIds.filter { it in candSet }.toSet()
+        if (pickCands.isEmpty()) return false
+        val keptCands = cands.filter { it in keptIds }.toSet()
+        return keptCands == pickCands
+    }
+
+    /** 🛡 v1.8.5 그룹의 모든 사진이 정리 대상인지 — 이 경우엔 '직접 고르는 중' 대신 솔직한 경고 문구를 보여 준다 */
+    fun isAllDelete(groupIds: Collection<Long>, keptIds: Set<Long>, favoriteIds: Set<Long>): Boolean =
+        groupIds.isNotEmpty() && groupIds.none { it in keptIds || it in favoriteIds }
 }

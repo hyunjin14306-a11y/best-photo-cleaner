@@ -28,6 +28,9 @@ object OutingPicker {
 
     const val MAX_PENALTY = 42f
 
+    /** 🛡 v1.8.5 — 점수가 NaN·무한대인 사진이 있어도 정렬·선정이 무너지지 않게 0점으로 다룬다 */
+    private fun safeScore(v: Float): Float = if (v.isFinite()) v else 0f
+
     fun penalty(c: Candidate<*>, p: Candidate<*>, timeSpread: Float = 1f): Float {
         var pen = 0f
         val ham = PhotoGrouping.hamming(c.dHash, p.dHash)
@@ -40,18 +43,19 @@ object OutingPicker {
         val pg = p.colorGrid
         if (cg != null && pg != null && PhotoGrouping.isValidColorGrid(cg) && PhotoGrouping.isValidColorGrid(pg)) {
             val diff = PhotoGrouping.colorDiff(cg, pg)
-            if (diff <= 0.12f) pen += 6f * (1f - diff / 0.12f)
+            if (diff.isFinite() && diff <= 0.12f) pen += 6f * (1f - diff / 0.12f)
         }
         if (c.timeMs > 0L && p.timeMs > 0L) {
             val dt = abs(c.timeMs - p.timeMs)
-            pen += timeSpread * when {
+            val spread = if (timeSpread.isFinite()) timeSpread else 1f
+            pen += spread * when {
                 dt <= 2 * 60_000L -> 14f
                 dt <= 8 * 60_000L -> 7f
                 dt <= 20 * 60_000L -> 3f
                 else -> 0f
             }
         }
-        return pen.coerceAtMost(MAX_PENALTY)
+        return if (pen.isFinite()) pen.coerceIn(0f, MAX_PENALTY) else 0f
     }
 
     /**
@@ -72,8 +76,8 @@ object OutingPicker {
                 if (used[i]) continue
                 var pen = 0f
                 for (p in picked) pen = maxOf(pen, penalty(cands[i], cands[p], timeSpread))
-                val eff = cands[i].score - pen
-                if (eff > bestEff + 1e-6f) {
+                val eff = safeScore(cands[i].score) - pen
+                if (bestIdx < 0 || eff > bestEff + 1e-6f) {
                     bestEff = eff
                     bestIdx = i
                 }
@@ -82,6 +86,7 @@ object OutingPicker {
             used[bestIdx] = true
             picked.add(bestIdx)
         }
-        return picked.sortedWith(compareByDescending<Int> { cands[it].score }.thenBy { it })
+        // 🛡 v1.8.5 — 점수 높은 순, 동점이면 원래 순서 (NaN 점수는 0점으로 정렬해 비교 불일치 방지)
+        return picked.sortedWith(compareByDescending<Int> { safeScore(cands[it].score) }.thenBy { it })
     }
 }

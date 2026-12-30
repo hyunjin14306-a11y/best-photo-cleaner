@@ -256,6 +256,10 @@ data class UiState(
     val jpgOptimize: JpgOptimizeState? = null,
     /** 🛡 v1.8.4 검토를 마쳐 '남김'으로 보호한 사진 id (SessionStore v6 저장) — 캐시 재확인 때 다시 정리 대상으로 잡지 않는다 */
     val reviewedKeepIds: Set<Long> = emptySet(),
+    /** 🛡 v1.8.5 유저가 명시적으로 '정리 대상'으로 둔 사진 id (SessionStore v6 선택 필드) — 추천 컷이어도 자동 보호 복구하지 않는다 */
+    val explicitDropIds: Set<Long> = emptySet(),
+    /** 🛡 v1.8.5 이번 캐시 재확인에서 자동 보호 복구한 추천 사진 수 (SummaryCard 안내 1줄) */
+    val recoveredPickCount: Int = 0,
     /** 🗜 v1.8.4 JPG 최적화 원본을 30일 휴지통으로 보내기 설정 — 마지막으로 고른 값을 기억한다 (API 30+ 기본 ON) */
     val jpgTrashOriginals: Boolean = JpgOptimizeRules.defaultTrashOriginals(Build.VERSION.SDK_INT)
 )
@@ -326,7 +330,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     // ── 이어하기 상태 ───────────────────────────────────────────────────
     private var sessionReady = false
     private var keptCustomized = false
-    private var pendingRestoreKept: Set<Long>? = null
+    /** 🛡 v1.8.5 직전 regroup 결과의 keptIds — 새로 복구된 추천 사진 수를 세는 기준선 */
+    private var baselineKept: Set<Long> = emptySet()
     private var analysisInProgress = false
     private var analysisDone = false
     private val saveExecutor = Executors.newSingleThreadExecutor()
@@ -361,12 +366,16 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val videoGranted = hasVideoPermission(application)
         if (saved != null) {
             keptCustomized = saved.keptCustomized
-            // v1.8.4 — keptCustomized 가 false여도 저장된 남길 사진(keptIds)을 캐시 재확인 때 보존한다
-            pendingRestoreKept = saved.keptIds.takeIf { it.isNotEmpty() }?.toSet()
             analysisInProgress = saved.analysisInProgress
             analysisDone = saved.analysisDone
+            // 🛡 v1.8.5 — 이전에 저장된 남김(keptIds)을 기준선으로 잡아 두면 캐시 재확인 때 복구된 추천 사진 수를 셀 수 있다
+            baselineKept = saved.keptIds.toSet()
             val favorites = saved.favoriteIds.toSet()
-            val validReviewed = saved.reviewedKeepIds.toSet()
+            val savedReviewed = saved.reviewedKeepIds.toSet()
+            // 🛡 v1.8.5 — v1.8.3 이하(v<6)는 검토 완료 보호 집합이 없어 keptIds가 유일한 '남김' 기록이다 → reviewedKeepIds로 합쳐 보존
+            // v6(v1.8.4)은 reviewedKeepIds 가 이미 완전하므로 keptIds(추천 컷 포함·오염 가능)를 기준으로 새로 계산한다.
+            val validReviewed = if (saved.version < 6) savedReviewed + saved.keptIds.toSet() else savedReviewed
+            val savedDrops = saved.explicitDropIds.toSet() - favorites
             // v1.5.0 — v1.4.1 이전 세션(v<2)에 저장된 기본값 'date'는 새 기본값 'place_time'으로 한 번만 이전한다
             val savedBasis = GroupBasis.fromKey(saved.groupBasis).let { b ->
                 if (saved.version < 2 && b == GroupBasis.DATE) GroupBasis.TIME_PLACE else b
@@ -394,6 +403,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 viewSize = ViewSize.fromKey(saved.viewSize),
                 timelineUnit = TimelineUnit.fromKey(saved.timelineUnit),
                 reviewedKeepIds = validReviewed,
+                explicitDropIds = savedDrops,
                 jpgTrashOriginals = JpgOptimizeRules.resolveTrashOriginals(saved.jpgTrashOriginals, Build.VERSION.SDK_INT),
                 growth = profile,
                 notes = notes,
@@ -504,6 +514,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             videoSort = st.videoSort.key,
             videoMinSize = st.videoMinSize.key,
             reviewedKeepIds = st.reviewedKeepIds.toList(),
+            explicitDropIds = st.explicitDropIds.toList(),
             jpgTrashOriginals = st.jpgTrashOriginals
         )
     }
@@ -573,8 +584,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         loadAttempted = true
         analysisJob?.cancel()
         regroupJob?.cancel()
-        // 새로고침 전에 결과 화면을 보고 있었다면 사용자가 직접 바꿔 둔 남길 사진을 다시 채워 넣는다
-        if (_state.value.keptIds.isNotEmpty()) pendingRestoreKept = _state.value.keptIds
+        // 🛡 v1.8.5 새로고침 전 결과 화면에 남김 사진이 있었다면 기준선으로 잡아 둔다 (keptIds는 regroup이 선정 불변식으로 다시 계산)
+        if (_state.value.keptIds.isNotEmpty()) baselineKept = _state.value.keptIds
         _state.update { it.copy(loadingGallery = true) }
         loadJob = viewModelScope.launch {
             val photos = withContext(Dispatchers.IO) { repository.loadAllImages() }
@@ -606,6 +617,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     cachedCount = cached,
                     favoriteIds = favorites,
                     reviewedKeepIds = st.reviewedKeepIds.filterTo(HashSet()) { it in validIds },
+                    explicitDropIds = st.explicitDropIds.filterTo(HashSet()) { it in validIds },
+                    recoveredPickCount = 0,
                     ungroupedIds = st.ungroupedIds.filterTo(HashSet()) { it in validIds },
                     timelineSelectedIds = st.timelineSelectedIds.filterTo(HashSet()) { it in validIds && it !in favorites },
                     missingSelectedIds = st.missingSelectedIds.filterTo(HashSet()) { it in validIds && it !in favorites },
@@ -750,25 +763,31 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
     /** 묶기 모드·강도·추천 개수가 바뀌면 사용자가 직접 바꿔 둔 남김을 새 추천으로 다시 계산한다 (⭐ 즐겨찾기·🛡 검토 완료 보호는 항상 보호) */
     private fun resetCustomKeptForRegroup() {
         keptCustomized = false
-        pendingRestoreKept = null
         analysisDone = false
-        // v1.8.4 — 미검토 사진은 새 추천으로 다시 계산하되 reviewedKeepIds·즐겨찾기는 남긴다
+        baselineKept = emptySet()
+        // v1.8.5 — 미검토 사진·명시적 해제 기록은 새 추천으로 다시 계산하되 reviewedKeepIds·즐겨찾기는 남긴다
         _state.update { st ->
-            st.copy(keptIds = ReviewHistoryRules.keptForRecompute(st.keptIds, st.reviewedKeepIds, st.favoriteIds))
+            st.copy(
+                keptIds = ReviewHistoryRules.keptForRecompute(st.keptIds, st.reviewedKeepIds, st.favoriteIds),
+                explicitDropIds = emptySet(),
+                recoveredPickCount = 0
+            )
         }
     }
 
     /** 🛡 v1.8.4 과거 보호 해제(전체 다시 보기) — reviewedKeepIds 를 비우고 새 추천으로 다시 계산한다 (⭐ 즐겨찾기는 그대로 보호) */
     fun releaseReviewedKeeps() {
-        val count = _state.value.reviewedKeepIds.size
+        val count = _state.value.reviewedKeepIds.size + _state.value.explicitDropIds.size
         if (count == 0) return
         keptCustomized = false
-        pendingRestoreKept = null
         analysisDone = false
+        baselineKept = emptySet()
         _state.update { st ->
             st.copy(
                 keptIds = st.keptIds.filterTo(HashSet()) { it in st.favoriteIds },
-                reviewedKeepIds = emptySet()
+                reviewedKeepIds = emptySet(),
+                explicitDropIds = emptySet(),
+                recoveredPickCount = 0
             )
         }
         persistSession()
@@ -894,8 +913,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         regroupJob?.cancel()
         analysisInProgress = false
         analysisDone = false
-        // v1.8.4 — 필터를 바꿔도 keptIds·reviewedKeepIds 를 지우지 않고 캐시 재확인(regroup) 때 복원한다
-        if (_state.value.keptIds.isNotEmpty()) pendingRestoreKept = _state.value.keptIds
+        // v1.8.5 — 필터를 바꿔도 reviewedKeepIds·explicitDropIds 는 그대로이고 keptIds 는 regroup이 선정 불변식으로 다시 계산한다
+        if (_state.value.keptIds.isNotEmpty()) baselineKept = _state.value.keptIds
         var filteredAfter: List<GalleryPhoto> = emptyList()
         var cachedAfter = 0
         _state.update { st ->
@@ -913,7 +932,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 cachedCount = cached,
                 timelineSelectedIds = emptySet(),
                 missingSelectedIds = emptySet(),
-                swipeUndo = emptyList()
+                swipeUndo = emptyList(),
+                recoveredPickCount = 0
             )
         }
         persistSession()
@@ -941,6 +961,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 restoredCount = alreadyCached,
                 groups = emptyList(),
                 keptIds = emptySet(),
+                recoveredPickCount = 0,
                 analyzedCount = 0
             )
         }
@@ -1200,6 +1221,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         val favorites = snapshot.favoriteIds
         val ungrouped = snapshot.ungroupedIds
         val reviewedKeep = snapshot.reviewedKeepIds
+        val explicitDrop = snapshot.explicitDropIds
         val analysisDoneBefore = analysisDone
         if (photos.isEmpty()) {
             _state.update {
@@ -1219,13 +1241,20 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             val comp = withContext(Dispatchers.Default) {
                 computeGroups(photos, mode, sens, features, favorites, ungrouped, basis, groupingMode, outingStrength, pickPref, taste, genre, reviewedKeep)
             }
-            var appliedPending = false
+            // 🛡 v1.8.5 — 그룹마다 '💛 추천 컷' id 를 모은다. 낱장 컷(정리 대상이 아닌 1장 그룹)은 제외.
+            val groupPicks = comp.groups.filter { it.photos.size > 1 }.map { g ->
+                ReviewHistoryRules.GroupPicks(
+                    photoIds = g.photoIds,
+                    pickIds = g.recommendedPhotos.mapTo(HashSet()) { it.photo.id }
+                )
+            }
+            var applied = false
             _state.update { cur ->
                 when {
                     cur.mode != mode || cur.sensitivity != sens || cur.groupBasis != basis ||
                         cur.groupingMode != groupingMode || cur.outingStrength != outingStrength ||
                         cur.pickPref != pickPref || cur.tasteProfile != taste || cur.photoGenre != genre ||
-                        cur.reviewedKeepIds != reviewedKeep -> cur
+                        cur.reviewedKeepIds != reviewedKeep || cur.explicitDropIds != explicitDrop -> cur
                     comp.count == 0 -> cur.copy(
                         phase = Phase.NEEDS_SCAN,
                         restoredCount = 0,
@@ -1233,24 +1262,25 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     )
                     else -> {
                         val existingIds = cur.allPhotos.mapTo(HashSet()) { it.id }
-                        // 🛡 v1.8.4 — 그룹 안이 아니라 allPhotos 에 남아 있는 모든 사진을 기준으로 보존한다.
-                        // 이미 검토를 마친 keptIds·reviewedKeepIds 는 keptCustomized 가 false 여도 캐시
-                        // 재확인(analysisDoneBefore) 때 보존해 과거 사진이 다시 정리 대상으로 잡히지 않게 한다.
-                        val decision = ReviewHistoryRules.keptAfterRegroup(
-                            currentKeptIds = cur.keptIds,
+                        // 🛡 v1.8.5 선정 불변식 — 모든 그룹의 추천 컷은 유저가 명시적으로 정리 대상으로 해제하지 않은 한
+                        // 그룹 재편성·캐시 재확인·v1.8.4 오염 세션 덮어쓰기 직후에도 항상 남김으로 보호한다.
+                        val plan = ReviewHistoryRules.keptAfterRegroupV2(
                             reviewedKeepIds = cur.reviewedKeepIds,
                             favoriteIds = cur.favoriteIds,
                             existingIds = existingIds,
-                            defaultKeptIds = comp.keptIds,
-                            pendingRestoreKept = pendingRestoreKept,
-                            keptCustomized = keptCustomized,
-                            analysisDoneBefore = analysisDoneBefore
+                            groups = groupPicks,
+                            explicitDropIds = cur.explicitDropIds
                         )
-                        appliedPending = decision.pendingApplied
+                        // 캐시 재확인 때 이전 keptIds에 없던 추천 컷이 복구되면 그 수를 안내한다
+                        val recovered = if (analysisDoneBefore) {
+                            (plan.protectedPickIds - baselineKept).size.coerceAtLeast(0)
+                        } else 0
+                        applied = true
                         cur.copy(
                             phase = Phase.RESULT,
                             groups = comp.groups,
-                            keptIds = decision.keptIds,
+                            keptIds = plan.keptIds,
+                            recoveredPickCount = recovered,
                             analyzedCount = comp.count,
                             progressDone = comp.count,
                             progressTotal = comp.count,
@@ -1261,10 +1291,11 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 }
             }
             val now = _state.value
-            if (now.phase == Phase.RESULT && now.mode == mode && now.sensitivity == sens && now.groupBasis == basis &&
+            if (applied && now.phase == Phase.RESULT && now.mode == mode && now.sensitivity == sens && now.groupBasis == basis &&
                 now.groupingMode == groupingMode && now.outingStrength == outingStrength && now.pickPref == pickPref &&
-                now.tasteProfile == taste && now.photoGenre == genre && now.reviewedKeepIds == reviewedKeep) {
-                if (appliedPending) pendingRestoreKept = null
+                now.tasteProfile == taste && now.photoGenre == genre && now.reviewedKeepIds == reviewedKeep &&
+                now.explicitDropIds == explicitDrop) {
+                baselineKept = now.keptIds
                 analysisDone = true
                 analysisInProgress = false
                 persistSession()
@@ -1289,7 +1320,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         _state.update { cur ->
             val kept = if (nowKept) cur.keptIds + photoId else cur.keptIds - photoId
             val reviewed = ReviewHistoryRules.withManualKeep(cur.reviewedKeepIds, listOf(photoId), nowKept)
-            cur.copy(keptIds = kept, reviewedKeepIds = reviewed)
+            // 🛡 v1.8.5 — '정리 대상'으로 바꾼 의도를 기록해 regroup 때 추천 컷 자동 복구가 되돌리지 않게 한다
+            val drops = if (nowKept) cur.explicitDropIds - photoId else cur.explicitDropIds + photoId
+            cur.copy(keptIds = kept, reviewedKeepIds = reviewed, explicitDropIds = drops)
         }
         keptCustomized = true
         persistSession()
@@ -1302,7 +1335,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             val next = MemoryRecommendation.keepOnly(groupPhotoIds, photoId, st.favoriteIds)
             st.copy(
                 keptIds = (st.keptIds - groupPhotoIds) + next,
-                reviewedKeepIds = ReviewHistoryRules.withGroupKeep(st.reviewedKeepIds, groupPhotoIds, next)
+                reviewedKeepIds = ReviewHistoryRules.withGroupKeep(st.reviewedKeepIds, groupPhotoIds, next),
+                // 고른 사진·즐겨찾기를 뺀 나머지는 명시적으로 정리 대상
+                explicitDropIds = (st.explicitDropIds + groupPhotoIds) - next
             )
         }
         keptCustomized = true
@@ -1317,7 +1352,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         _state.update { st ->
             st.copy(
                 keptIds = st.keptIds + groupPhotoIds,
-                reviewedKeepIds = st.reviewedKeepIds + groupPhotoIds
+                reviewedKeepIds = st.reviewedKeepIds + groupPhotoIds,
+                explicitDropIds = st.explicitDropIds - groupPhotoIds
             )
         }
         keptCustomized = true
@@ -1332,7 +1368,9 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 st.favoriteIds.filterTo(HashSet()) { it in groupPhotoIds }
             st.copy(
                 keptIds = (st.keptIds - groupPhotoIds) + protect,
-                reviewedKeepIds = ReviewHistoryRules.withGroupKeep(st.reviewedKeepIds, groupPhotoIds, protect)
+                reviewedKeepIds = ReviewHistoryRules.withGroupKeep(st.reviewedKeepIds, groupPhotoIds, protect),
+                // 추천 컷·즐겨찾기 이외는 명시적으로 정리 대상 (추천 컷 해제 기록도 지운다)
+                explicitDropIds = (st.explicitDropIds + groupPhotoIds) - protect
             )
         }
         keptCustomized = true
@@ -1355,6 +1393,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                     favoriteIds = st.favoriteIds + photoId,
                     keptIds = st.keptIds + photoId,
                     reviewedKeepIds = st.reviewedKeepIds + photoId,
+                    explicitDropIds = st.explicitDropIds - photoId,
                     timelineSelectedIds = st.timelineSelectedIds - photoId
                 )
             }
@@ -1437,6 +1476,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 favoriteIds = cur.favoriteIds + toAdd,
                 keptIds = cur.keptIds + toAdd,
                 reviewedKeepIds = cur.reviewedKeepIds + toAdd,
+                explicitDropIds = cur.explicitDropIds - toAdd,
                 timelineSelectedIds = cur.timelineSelectedIds - toAdd
             )
         }
@@ -1456,7 +1496,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             cur.copy(
                 timelineSelectedIds = cur.timelineSelectedIds - set,
                 keptIds = cur.keptIds + set,
-                reviewedKeepIds = cur.reviewedKeepIds + set
+                reviewedKeepIds = cur.reviewedKeepIds + set,
+                explicitDropIds = cur.explicitDropIds - set
             )
         }
         keptCustomized = true
@@ -1488,6 +1529,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 timelineSelectedIds = next.timelineSelectedIds,
                 favoriteIds = next.favoriteIds,
                 reviewedKeepIds = ReviewHistoryRules.withManualKeep(cur.reviewedKeepIds, listOf(photoId), keepNow),
+                explicitDropIds = if (keepNow) cur.explicitDropIds - photoId else cur.explicitDropIds + photoId,
                 swipeUndo = (cur.swipeUndo + entry).takeLast(SWIPE_UNDO_LIMIT)
             )
         }
@@ -1513,6 +1555,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 timelineSelectedIds = restored.timelineSelectedIds,
                 favoriteIds = restored.favoriteIds,
                 reviewedKeepIds = ReviewHistoryRules.withManualKeep(cur.reviewedKeepIds, listOf(entry.photoId), entry.prevKept),
+                explicitDropIds = if (entry.prevKept) cur.explicitDropIds - entry.photoId else cur.explicitDropIds + entry.photoId,
                 swipeUndo = cur.swipeUndo.dropLast(1)
             )
         }
@@ -1565,6 +1608,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 favoriteIds = cur.favoriteIds + toAdd,
                 keptIds = cur.keptIds + toAdd,
                 reviewedKeepIds = cur.reviewedKeepIds + toAdd,
+                explicitDropIds = cur.explicitDropIds - toAdd,
                 missingSelectedIds = cur.missingSelectedIds - toAdd
             )
         }
@@ -1591,6 +1635,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 missingSelectedIds = next.selectedIds,
                 keptIds = next.keptIds,
                 reviewedKeepIds = cur.reviewedKeepIds + set,
+                explicitDropIds = cur.explicitDropIds - set,
                 missingIncludedIds = next.queueIds
             )
         }
@@ -2155,6 +2200,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 ungroupedIds = st.ungroupedIds - idSet,
                 keptIds = st.keptIds - idSet,
                 reviewedKeepIds = st.reviewedKeepIds - idSet,
+                explicitDropIds = st.explicitDropIds - idSet,
                 notes = st.notes - idSet,
                 swipeUndo = st.swipeUndo.filterNot { it.photoId in idSet },
                 cachedCount = countCached(filtered)
@@ -2167,6 +2213,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
             }
         }
         saveNotesAsync()
+        // 🛡 v1.8.5 — 변환본·원본 정리 뒤 regroup 에서 사라진 사진이 추천 복구 수로 잘못 세어지지 않게 기준선을 맞춘다
+        baselineKept = _state.value.keptIds
         if (_state.value.phase == Phase.RESULT) regroup() else persistSession()
         loadTrash()
         setMessage(
@@ -2476,6 +2524,7 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
                 ungroupedIds = st.ungroupedIds - idSet,
                 keptIds = review.keptIds,
                 reviewedKeepIds = review.reviewedKeepIds,
+                explicitDropIds = st.explicitDropIds - idSet,
                 notes = st.notes - idSet,
                 swipeUndo = st.swipeUndo.filterNot { it.photoId in idSet },
                 cachedCount = countCached(filtered)
@@ -2483,6 +2532,8 @@ class PhotoCleanerViewModel(application: Application) : AndroidViewModel(applica
         }
         keptCustomized = true
         saveNotesAsync()
+        // 🛡 v1.8.5 — 삭제 직후 regroup 의 복구 수 기준선을 맞춘다
+        baselineKept = _state.value.keptIds
         if (_state.value.phase == Phase.RESULT) {
             regroup()
         } else {

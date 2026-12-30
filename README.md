@@ -7,7 +7,50 @@
 - Google ML Kit Face Detection (번들 모델 · 오프라인)
 - 100% 온디바이스 · **네트워크 권한 없음**
 
-> **현재 버전: v1.8.4 (versionCode 16)** — ♻️ JPG 최적화 원본 30일 휴지통 설정 기억(API 30+ 기본 ON) + 완료 화면 사후 정리 버튼 + 🔎 이미 최적화된 원본 찾아 휴지통 · 🛡 캐시 재확인 때 과거 사진이 다시 정리 대상으로 잡히지 않게 검토 완료 보호(`reviewedKeepIds`·SessionStore v6) · 변환본(`최적화_JPG`) 정리 그룹·빠진 사진 제외 · 자가 점검 63항목 · v1.8.3 기능 전부 유지
+> **현재 버전: v1.8.5 (versionCode 17)** — 🛡 추천(💛) 사진이 정리 대상에 포함되던 선정 버그 근본 수정: 모든 그룹의 추천 컷은 명시적으로 해제하지 않은 한 캐시 재확인·그룹 재편성·v1.8.4 오염 세션 업데이트 직후에도 자동 보호(복구) + '추천 0장·정리 후보 8장'인데 '추천 컷 3장만 남기고…'라던 모순 문구 차단 + 나들이 세션 제목 3줄 꺾임·하단 CTA 잘림 수정 · 자가 점검 71항목 · v1.8.4 기능 전부 유지
+
+---
+
+## 🛡 v1.8.5 업데이트 (추천 사진이 정리 대상에 포함되던 선정 버그 근본 수정 + 문구·줄바꿈)
+
+### 제보 (2026-12-30 09:03 캡처)
+- 화면: `🎈 나들이 세션 · 사진 8장` 옆 배지 **`💛 추천 0장 · 정리 후보 8장`** 인데, 안내 문구는 **`💛 추천 컷 3장만 남기고 나머지 5장을 정리 후보로 골랐어요.`** — 서로 모순.
+- 사진 카드에 **`💛 추억 추천`** 배지와 **`정리 대상`** 빨간 배지가 동시에 표시 → 추천 컷이 정리 대상으로 잡힘. 하단 `🧐 정리할 3723장 최종 검토 · 1…` 처럼 정리 후보가 폭증.
+- 유저 말: "왜 추천사진도 정리대상에 포함되지 ~?" · "사진 선정에 오류 없게 다시 해".
+
+### 근본 원인
+1. **`regroup`이 추천 컷을 버렸다** — `ReviewHistoryRules.keptAfterRegroup()`이 `pendingRestoreKept != null` 또는 `keptCustomized`/`analysisDoneBefore == true`이면 `defaultKeptIds`(= 새 추천 컷)를 **통째로 버리고** 기존 `keptIds`만 돌려줬습니다. 캐시 재확인·필터 전환·새 사진 추가·그룹 재편성·v1.8.4 덮어쓰기 직후처럼 `keptIds`에 없던 그룹(또는 비어 버린 그룹)의 추천 컷이 전부 `정리 대상`으로 빠졌습니다(App 4,052~4,071줄 판정 · View 1,232~1,248줄 계산).
+2. **`picksOnly` 판정이 반대 방향만 봤다** — `PhotoCleanerApp.kt:4052`가 `candidates.none { 남김 }`만 확인해, 추천 컷이 남김에 **하나도 없어도** `'추천만 남김'` 칩이 선택된 것으로 보이고 `'💛 추천 컷 3장만 남기고…'` 문구가 떴습니다. 배지·문구·선택 상태가 서로 다른 기준을 쓰고 있었습니다.
+3. **레이아웃** — 나들이 세션 제목과 우측 배지가 한 `Row`에 있어 360dp·큰 글꼴에서 제목이 3줄로 꺾였고(캡처), 하단 CTA는 `maxLines = 1`에 `formatBytes` 원문(`1.2 GB`)을 붙여 `1...`로 잘렸습니다.
+4. **선정 안전성** — `OutingPicker`가 `score`가 NaN인 후보를 그대로 정렬·선정에 넣었고(정렬 규칙 위반 가능), `PhotoScoring.score()`는 합계 NaN을 `coerceIn`으로 막지 못했습니다(예전 `memorableScore`·`outingPickScore`는 clamp01로 방어).
+
+### 1. 🛡 선정 불변식 — 추천 컷은 절대 자동으로 정리 대상이 되지 않는다 (`ReviewHistoryRules.kt` · `PhotoCleanerViewModel.kt`)
+- 신규 `ReviewHistoryRules.keptAfterRegroupV2()` — regroup의 남김 계산을 **추천 컷 기준**으로 다시 설계했습니다.
+  - ⭐ 즐겨찾기, 🛡 검토 완료 남김(`reviewedKeepIds`), **모든 그룹의 💛 추천 컷**(`GroupPicks.pickIds`)을 합집합으로 보호. 그룹 전체 사진(`photoIds`)에 실제로 속한 추천 컷만 인정합니다.
+  - `explicitDropIds`(유저가 명시적으로 '정리 대상'으로 둔 사진)에 있는 추천 컷만 제외 → **유저 의도는 100% 보존**.
+  - `regroup`은 `computeGroups`가 만든 그룹에서 추천 컷을 모아 이 규칙으로 kept를 계산합니다. 그룹이 새로 생기거나 추천이 바뀌어도, 캐시를 다시 확인해도, v1.8.4에서 오염된 `photo_session.json`을 들고 덮어쓰기 업데이트해도 **별도 초기화 없이 추천 컷이 자동 복구**됩니다.
+- `explicitDropIds` 기록 지점: `toggleKeep(false)`·스와이프 정리·`keepOnly`(그룹 내 나머지)·`keepPicks`(추천·즐겨찾기 외). 해제 지점: 남김/즐겨찾기/보관/스와이프 되돌리기·`keepAllInGroup`.
+- 모드·강도·추천 수·장르 변경(`resetCustomKeptForRegroup`)과 `releaseReviewedKeeps()`는 `explicitDropIds`를 비우고 새 추천으로 다시 계산합니다(재추천 정합성).
+- `loadGallery`·`resetForFilter`의 `pendingRestoreKept`(오염된 keptIds 복원) 경로를 없애고, 대신 결과 화면에 **`🛡 추천 사진 N장 자동 보호 복구 — 추천 컷이 정리 대상에서 빠졌어요.`** 한 줄(SummaryCard)로 복구 장수를 알려 줍니다(팝업 없음).
+- 하위 호환: v1.8.3 이하 세션(v<6)은 `keptIds`를 `reviewedKeepIds`로 합쳐 보존하고, v1.8.4(v6) 파일은 이미 있는 `reviewedKeepIds`를 기준으로 다시 계산합니다. `SessionStore` 형식 v6 유지 + `explicitDropIds` 선택 필드 추가(없으면 빈 목록 → 자동 복구).
+
+### 2. 🛡 문구·배지 판정 일치 (`MemoryRecommendation.kt` · `PhotoCleanerApp.kt`)
+- 신규 `MemoryRecommendation.isRecommendedOnly()` — **추천 컷 전부가 실제 남김이고, 추천이 아닌 사진은 하나도 남김이 아닐 때만** true. 나들이 세션 `picksOnly`가 이 판정을 씁니다. 추천 0장 상태에서 `'추천만 남김'` 선택·`'추천 컷 3장만 남기고…'` 문구가 나오는 경로를 원천 차단.
+- 신규 `ReviewHistoryRules.isGroupAllDropped()` / `MemoryRecommendation.isAllDelete()` — 그룹 사진이 모두 정리 대상이면 배지를 **`⚠ 모두 정리 대상 · 남긴 사진 0장`**(빨간색)으로, 안내 문구를 **`⚠ 이 세션은 사진 N장이 모두 정리 대상이에요… '💛 추천만 남김'을 눌러 주세요.`** 로 바꿔 솔직하게 알립니다('직접 고르는 중'으로 얼버무리지 않음). 일반 그룹 카드도 같은 규칙(배지 `⚠ 0장 남김 · N장 정리`).
+
+### 3. 📱 모바일 레이아웃·가독성 (Galaxy S23 FE 360dp · 큰 글꼴 1.3x)
+- 나들이 세션 헤더를 `Row(제목+배지)` → **`Column(제목 → 배지 → 칩)`** 으로 바꿔 제목이 3줄로 꺾이지 않게 했습니다(제목 `maxLines = 2`, 배지 `maxLines = 2`).
+- 하단 `🧐 정리할 N장 최종 검토 · X.X GB` — `maxLines = 2`·가운데 정렬·`contentPadding` 12/8dp로 `1...` 처럼 끝이 잘리지 않게 했습니다(52dp 최소 높이 유지).
+- 추천 카드 하단(`✓ 남길 사진` + `사진을 누르면 크게 비교`)은 남는 폭 안에서 2줄 줄바꿈(`weight(1f)`·`textAlign = End`)으로 겹침을 막았습니다.
+
+### 4. 🛡 선정 자체의 안전성 (`OutingPicker.kt` · `PhotoScoring.kt`)
+- `OutingPicker`: NaN·무한대 점수를 0점으로 다루고, 동점이면 원래 순서, NaN 감점 배율은 1.0으로 대체. 감점은 `0..MAX_PENALTY`로 제한.
+- `PhotoScoring.score()`: 합계 NaN을 `clamp01`로 0 처리(0~100 보장). 흐림·눈 감음·얼굴 잘림 감점과 `최적화_JPG` 변환본 제외는 그대로.
+- 최종 검토·정리 후보는 `keptIds`·`favoriteIds`·변환본을 0건 누수로 재확인(자가 점검 69).
+
+### 5. 검증
+- `versionCode=17` `versionName=1.8.5`, 서명 SHA-256 `c5cb25c8…76f8d4` 동일(같은 키 · 덮어쓰기 업데이트), `INTERNET`·`ACCESS_NETWORK_STATE` 0개, `allowBackup="false"`, APK 25,028,554 bytes.
+- 자가 점검 **71항목**(신규 64~71): v1.8.4 오염 세션 자동 복구, 새 그룹·추천 변경 regroup 보호, `picksOnly` 모순 문구 차단, 명시적 해제·그룹 선택 의도 보존(해제 1장/모두·이 사진만·추천만·모두 남김), 모드·추천 수 변경 정합성, 최종 검토 누수 0, `OutingPicker`/`PhotoScoring` NaN·동점·감점 안전성, `SessionStore` `explicitDropIds` 왕복·v1.8.4 파일 하위 호환.
 
 ---
 
