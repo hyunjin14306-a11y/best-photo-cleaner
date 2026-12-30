@@ -7,7 +7,16 @@
 - Google ML Kit Face Detection (번들 모델 · 오프라인)
 - 100% 온디바이스 · **네트워크 권한 없음**
 
-> **현재 버전: v1.8.6 (versionCode 18)** — 🪶 포니테일 경량화(기능 변경 0): R8 코드·리소스 축소로 APK **25.03MB → 15.02MB (−40.0%)**, dex 11.53MB → 2.02MB(클래스 18,307 → 5,884, −67.9%), `PhotoCleanerApp.kt` 8,145줄 → 1,440줄(5개 응집 파일 분리), 죽은 코드 삭제·남김/정리 판정 단일화·바텀시트 5중 복사 통합 · 자가 점검 72항목 · v1.8.5 기능 전부 유지 · 서명·권한 동일
+> **현재 버전: v1.8.7 (versionCode 19)** — 🩹 문구 버그 핫픽스: 나들이 세션 '모두 정리 대상' 안내의 `$picks.size → ${picks.size}` 수정(내부 객체 덤프 노출 제거) · 하단 CTA 용량(`10.36 GB`)이 숫자/단위로 갈라지지 않게 NBSP 적용 · 자가 점검 72항목 PASS · 서명·권한·R8 설정 동일
+
+---
+
+## 🩹 v1.8.7 핫픽스 (문구 버그 2건 — 기능·동작 변경 없음)
+
+1. **나들이 세션 경고 문구 오타** — `MemoryTabScreen.kt` `OutingSessionHeaderCard`: `추천 컷 $picks.size장이 …` → `추천 컷 ${picks.size}장이 …`. Kotlin 문자열 템플릿에서 `$picks`만 치환돼 `ScoredPhoto(photo=GalleryPhoto(id=…))` 내부 데이터가 화면에 그대로 출력되던 문제 수정. (`$식별자.속성` 형태 전수 grep — 해당 1건뿐, 나머지는 `$id.jpg`·`$FILE_NAME.tmp`처럼 정상.)
+2. **하단 CTA 줄바꿈** — `PhotoCleanerApp.kt` `DeleteBottomBar` 호출부에서 `formatBytes(deleteBytes)`의 공백을 NBSP(`\u00A0`)로 바꿔 `10.36\nGB`처럼 숫자와 단위가 갈라지지 않고 `🧐 정리할 N장 최종 검토 ·` / `10.36 GB` 두 줄로 깔끔하게 나뉘게 함.
+
+- **`allDropped`(세션 사진 4장이 모두 정리 대상) 안내** — `explicitDropIds`에 추가되는 경로는 사용자 동작(`toggleKeep`, `keepOnly`, `keepPicks`, 스와이프 정리 `applySwipe(DELETE)`)뿐이며 자동으로 채우는 코드 경로는 없음(코드 점검). 추천 컷은 v1.8.5 선정 불변식으로 보호되므로, 그 세션의 사진 4장이 모두 `explicitDropIds`에 들어간 것은 이전에 사용자가 정리 대상으로 지정한 기록이 남아 있기 때문 — 임의로 지우지 않고 그대로 둠.
 
 ---
 

@@ -1654,7 +1654,7 @@ private fun OutingSessionHeaderCard(
                 when {
                     allKept -> "이 세션은 모두 남겨요. 정리하는 사진이 없어요."
                     picksOnly -> "💛 추천 컷 ${picks.size}장만 남기고 나머지 ${candidates.size}장을 정리 후보로 골랐어요."
-                    allDropped -> "⚠ 이 세션은 사진 ${group.photos.size}장이 모두 정리 대상이에요. 추천 컷 $picks.size장이 정리 대상에 들어가 있어요 — 남길 사진은 '✓ 남길 사진'으로 바꾸거나 '💛 추천만 남김'을 눌러 주세요."
+                    allDropped -> "⚠ 이 세션은 사진 ${group.photos.size}장이 모두 정리 대상이에요. 추천 컷 ${picks.size}장이 정리 대상에 들어가 있어요 — 남길 사진은 '✓ 남길 사진'으로 바꾸거나 '💛 추천만 남김'을 눌러 주세요."
                     else -> "직접 고르는 중 — 사진의 '✓ 남김 / 정리' 배지를 눌러 바꿀 수 있어요."
                 },
                 fontSize = 12.sp,

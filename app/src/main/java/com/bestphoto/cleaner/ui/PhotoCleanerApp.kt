@@ -592,7 +592,8 @@ private fun HomeScreen(
                             )
                         }
                     } else if (state.phase == Phase.RESULT && deletePhotos.isNotEmpty()) {
-                        DeleteBottomBar("🧐 정리할 ${deletePhotos.size}장 최종 검토 · ${formatBytes(deleteBytes)}") {
+                        // 🩹 v1.8.7 — '10.36\nGB'처럼 숫자와 단위가 갈라지지 않게 용량 안의 공백을 줄바꿈 없는 공백(NBSP)으로
+                        DeleteBottomBar("🧐 정리할 ${deletePhotos.size}장 최종 검토 · ${formatBytes(deleteBytes).replace(' ', '\u00A0')}") {
                             openReview(PhotoCleanerViewModel.DeleteOrigin.MEMORY, deletePhotos)
                         }
                     }
